@@ -23,13 +23,17 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
       seconds, and menus, loads and the first seconds after them are not judged.
 
   LARP_DETAIL_ADAPTIVE=1   (optional: LARP_DETAIL_ADAPTIVE_CARD=90, the card's share in
-                            percent; LARP_DETAIL_ADAPTIVE_RANGE=0.4-1, least-most)
+                            percent; LARP_DETAIL_ADAPTIVE_RANGE=0.4-1, least-most;
+                            LARP_DETAIL_ADAPTIVE_UP=1, the way up as a share of the way down)
       World detail held to the card's load (added 2026-12-12, third build). The title's
       world LOD scale, which the object_detail_distance option holds at a fixed value,
       is moved once a second so that the card's time for a frame stays near 90% of the
       cap's interval: less detail in the distance where a scene is heavy, the title's
       own again where it is light. Meant to keep a 30 frames a second cap in every
       scene without frame generation. No pause when it moves.
+      Fourth build (after the first run in the game, where it held the card near its
+      share): judged every half second instead of every second, and up as quickly as
+      down (LARP_DETAIL_ADAPTIVE_UP=0.25 for the slower way up of before).
       New file crates/larp-gpu/src/detailgov.rs; small changes in frame.rs, host.rs
       and crates/larp-hle/src/settings.rs.
 

@@ -2034,6 +2034,19 @@ static COPY_BACK: [std::sync::atomic::AtomicU64; 2] =
 /// ends that queue's idle stretch.
 static CARD_CLOCK_US: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
+/// The card's idle time so far, in microseconds, never set back (the first
+/// of [`CARD_CLOCK_US`] is, at every frame line): for a count of the card's
+/// busy share over another stretch than the line's ([`card_idle_us`],
+/// `crate::detailgov`).
+static CARD_IDLE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The card's idle time so far ([`CARD_IDLE_US`]); `None` while the clock's
+/// threads do not watch both queues ([`CARD_CLOCK_WATCHED`]): it stays 0
+/// then, which is not a card that was never idle.
+pub(crate) fn card_idle_us() -> Option<u64> {
+    CARD_CLOCK_WATCHED.iter().all(|w| w.load(Ordering::Relaxed)).then(|| CARD_IDLE_US.load(Ordering::Relaxed))
+}
+
 /// Of the thread that holds the submission lock: the microseconds it has
 /// worked so far (preparing, copying back; not its waits for the card), and
 /// since when it works now ([`now_us`] plus one; 0: it does not).
@@ -9081,7 +9094,9 @@ impl Host {
         let _ = unsafe { self.queues[queue].Signal(&clock.fences[queue], state.sent[queue]) };
         if state.idle[queue].take().is_some() {
             if let Some((since, worked_then)) = state.none.take() {
-                CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
+                let idle = since.elapsed().as_micros() as u64;
+                CARD_CLOCK_US[0].fetch_add(idle, Ordering::Relaxed);
+                CARD_IDLE_US.fetch_add(idle, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
             clock_both(&mut state);
@@ -15087,7 +15102,6 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::adaptive::second(busy, draws);
         crate::steadycap::second(busy, ms, draws);
-        crate::detailgov::second(busy, ms, draws);
         crate::hostmem::second();
         crate::sessionwatch::second(elapsed.as_secs_f64(), fps, gpu, draws);
         crate::heapfeed::line(frames);

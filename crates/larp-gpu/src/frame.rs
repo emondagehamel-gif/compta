@@ -86,11 +86,13 @@ pub(crate) fn paced_interval() -> Duration {
 /// [`crate::steadycap`], and gives the clock the interval it takes, as
 /// [`set_cap`] gives it the cap's. Called with the clock unlocked.
 fn steady(slack: Duration, late: bool) {
-    crate::detailgov::flip_wait(slack, late);
-    let base = {
+    let (base, stretched) = {
         let _clock = clock();
-        base_interval()
+        let base = base_interval();
+        (base, current_interval() > base)
     };
+    // The world's detail is judged by the same waits (`LARP_DETAIL_ADAPTIVE`).
+    crate::detailgov::flip_wait(slack, late, base, stretched);
     let Some(taken) = crate::steadycap::flip_wait(slack, late, base) else {
         return;
     };

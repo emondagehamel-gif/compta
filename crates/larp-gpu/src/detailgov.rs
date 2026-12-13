@@ -1,5 +1,5 @@
 //! The world's detail held to the card's load: `LARP_DETAIL_ADAPTIVE=1`.
-//! Off unless set. PROTOTYPE: unit-tested, not yet run in the game.
+//! Off unless set. PROTOTYPE.
 //!
 //! Under a frame-rate cap the card's time for a frame follows the scene:
 //! in one player's logs 16 ms and 2.8 ms more for every thousand draws, so
@@ -12,18 +12,33 @@
 //! its world LOD scale, which `larp-hle` already holds at the value of the
 //! `object_detail_distance` option, writing it whenever the title's own
 //! code replaces it (`larp_hle::settings::lod_scale_once`, every frame).
-//! With this on, the value held is not fixed: once a second it is moved so
-//! that the card's time for a frame stays near a share of the cap's
+//! With this on, the value held is not fixed: every half second it is moved
+//! so that the card's time for a frame stays near a share of the cap's
 //! interval (`LARP_DETAIL_ADAPTIVE_CARD`, percent, 90 unless set) and the
-//! title's own time for a frame under it too: down quickly where a scene
-//! asks for more than that, up slowly where it leaves the card idle, within
-//! `LARP_DETAIL_ADAPTIVE_RANGE` (`least-most`, `0.4-1` unless set; the
-//! option's own values run from 0.25 to 4, the title's is 1).
+//! title's own time for a frame under it too: down where a scene asks for
+//! more than that, up where it leaves the card idle, by up to an eighth in
+//! a half second either way (`LARP_DETAIL_ADAPTIVE_UP`, a share of that for
+//! the way up, 1 unless set), within `LARP_DETAIL_ADAPTIVE_RANGE`
+//! (`least-most`, `0.4-1` unless set; the option's own values run from 0.25
+//! to 4, the title's is 1).
 //!
 //! So the frames keep fitting the cap's interval where a fixed detail would
 //! not, and the card is not left idle where a scene is light and the range
 //! lets the detail go over the title's own. Nothing is made again and
 //! nothing pauses: the title reads the scale every frame.
+//!
+//! The first run in the game (once a second, by the frame line's count of
+//! the card's busy share, up at a quarter of the speed it went down) held
+//! the card near its share: in one player's five minutes the scale moved
+//! between 0.40 and 0.75, and a fifth less of it took a twentieth off the
+//! card's time. Asked for after it, and done here: every half second, and
+//! up as quickly as down. The half second's busy share is counted here,
+//! from the card's idle time ([`crate::host::card_idle_us`]) between two of
+//! the title's waits. Seen in that run too: once the steady interval
+//! ([`crate::steadycap`]) had stretched the clock, the card sat at its
+//! share of the cap's interval, a little over what the clock asks for to
+//! go back, and the cap came back a minute late; so while the clock is
+//! stretched the card is held a little under its share.
 //!
 //! Menus, loads and the first seconds of the world after them are not
 //! judged, and nothing moves while the card's time is not counted.
@@ -35,23 +50,32 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The share of the cap's interval the card's time for a frame is held
-/// near, unless `LARP_DETAIL_ADAPTIVE_CARD` says another.
+/// near, unless `LARP_DETAIL_ADAPTIVE_CARD` says another; and what is left
+/// of that share while the clock is stretched.
 const CARD_SHARE: f32 = 0.90;
-/// The share of it the title's own time for a frame may take.
+const STRETCHED: f32 = 0.93;
+/// The share of the interval the title's own time for a frame may take
+/// (the time between two blocking waits less the sleep before it: its own
+/// work, and its waits for the card where the card is the limit).
 const OWN_SHARE: f32 = 0.92;
-/// A second in which this share of the blocking waits found their event
+/// A step in which this share of the blocking waits found their event
 /// already happened is over the interval by at least [`LATE_LOAD`], whatever
 /// the two times say.
 const LATE_SHARE: f32 = 0.30;
 const LATE_LOAD: f32 = 1.08;
-/// Within this of the share nothing moves (as a logarithm: 3%).
-const DEAD: f32 = 0.03;
+/// Nothing moves within this of the share (as logarithms): 3% over it, 6%
+/// under it. The way up asks for more, so that a load at the edge does not
+/// move the detail back and forth.
+const DEAD_OVER: f32 = 0.03;
+const DEAD_UNDER: f32 = 0.06;
 /// How much of what is over or under is taken off or put on the scale in a
-/// second, and the most of it either way (as logarithms: the detail goes
-/// down by up to 14% a second and up by up to 4%).
-const GAIN: f32 = 1.0;
-const DOWN_MOST: f32 = 0.15;
-const UP_MOST: f32 = 0.04;
+/// step, and the most of it (as logarithms: an eighth of the scale in a
+/// half second). The card's time moved by a quarter of what the scale did
+/// in the first run, so twice the difference comes to half of it a step.
+const GAIN: f32 = 2.0;
+const STEP_MOST: f32 = 0.125;
+/// The time a step judges, in milliseconds.
+const STEP_MS: f32 = 500.0;
 /// The range of the scale unless `LARP_DETAIL_ADAPTIVE_RANGE` gives one,
 /// and the widest one it may give (the option's own values).
 const LEAST: f32 = 0.4;
@@ -60,11 +84,11 @@ const WIDEST: (f32, f32) = (0.25, 4.0);
 /// Under this many draws a frame the title is in a menu, a load or a cut,
 /// and after them the world streams in for a while: neither is judged.
 const WORLD_DRAWS: f32 = 1_000.0;
-const WARM_UP_S: u32 = 5;
+const WARM_UP_STEPS: u32 = 10;
 /// A frame longer than this is a pause of another kind, not the load.
 const LONGEST_COUNTED_MS: f32 = 250.0;
 
-/// The decision. Fed once a second ([`Governor::second`]).
+/// The decision. Fed once a step, every half second ([`Governor::step`]).
 #[derive(Clone, Debug)]
 pub(crate) struct Governor {
     /// The scale held now, and its range.
@@ -73,16 +97,18 @@ pub(crate) struct Governor {
     most: f32,
     /// The share of the interval the card's time is held near.
     card_share: f32,
-    /// Whether the title is in the world, and the seconds of it still not
+    /// The share of [`STEP_MOST`] a step up may take.
+    up: f32,
+    /// Whether the title is in the world, and the steps of it still not
     /// judged.
     world: bool,
     warm_up: u32,
 }
 
-/// A second of the title's frames, as the frame line and the pacing clock
-/// count it.
+/// A step's worth of the title's frames, as the pacing clock and the
+/// card's clock count them.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Second {
+pub(crate) struct Sample {
     /// The card's time for a frame (its busy share of the frame time), in
     /// milliseconds, where it is counted.
     pub(crate) card_ms: Option<f32>,
@@ -91,16 +117,19 @@ pub(crate) struct Second {
     pub(crate) own_ms: Option<f32>,
     /// The share of the blocking waits that found their event happened.
     pub(crate) late_share: f32,
-    /// The cap's interval, in milliseconds.
+    /// The cap's interval, in milliseconds, and whether the clock is
+    /// stretched over it now.
     pub(crate) interval_ms: f32,
+    pub(crate) stretched: bool,
     /// The draws of a frame.
     pub(crate) draws: f32,
 }
 
 impl Governor {
     /// From `scale` (the option's value, or the title's own), within
-    /// `least..=most`, holding the card near `card_share` of the interval.
-    pub(crate) fn new(scale: f32, (least, most): (f32, f32), card_share: f32) -> Self {
+    /// `least..=most`, holding the card near `card_share` of the interval,
+    /// a step up taking `up` of what a step down may.
+    pub(crate) fn new(scale: f32, (least, most): (f32, f32), card_share: f32, up: f32) -> Self {
         let least = if least.is_finite() {
             least.clamp(WIDEST.0, WIDEST.1)
         } else {
@@ -121,11 +150,17 @@ impl Governor {
         } else {
             CARD_SHARE
         };
+        let up = if up.is_finite() {
+            up.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
         Self {
             scale,
             least,
             most,
             card_share,
+            up,
             world: true,
             warm_up: 0,
         }
@@ -136,14 +171,19 @@ impl Governor {
         self.scale
     }
 
-    /// How far a second is over (above 1) or under what it may take, where
+    /// How far a step is over (above 1) or under what it may take, where
     /// the card's time is counted.
-    fn load(&self, s: Second) -> Option<f32> {
+    fn load(&self, s: Sample) -> Option<f32> {
         let card = s.card_ms.filter(|ms| ms.is_finite() && *ms >= 0.0)?;
         if !(s.interval_ms.is_finite() && s.interval_ms > 0.0) {
             return None;
         }
-        let mut load = card / (s.interval_ms * self.card_share);
+        let share = if s.stretched {
+            self.card_share * STRETCHED
+        } else {
+            self.card_share
+        };
+        let mut load = card / (s.interval_ms * share);
         if let Some(own) = s.own_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
             load = load.max(own / (s.interval_ms * OWN_SHARE));
         }
@@ -153,12 +193,12 @@ impl Governor {
         Some(load)
     }
 
-    /// A second went by. Returns the scale to hold from now on, when it
+    /// A step went by. Returns the scale to hold from now on, when it
     /// moves.
-    pub(crate) fn second(&mut self, s: Second) -> Option<f32> {
+    pub(crate) fn step(&mut self, s: Sample) -> Option<f32> {
         let world = !(s.draws < WORLD_DRAWS);
         if world && !self.world {
-            self.warm_up = WARM_UP_S;
+            self.warm_up = WARM_UP_STEPS;
         }
         self.world = world;
         if !world {
@@ -169,10 +209,10 @@ impl Governor {
             return None;
         }
         let over = self.load(s)?.max(f32::MIN_POSITIVE).ln();
-        if over.abs() < DEAD {
+        if over < DEAD_OVER && over > -DEAD_UNDER {
             return None;
         }
-        let step = (-GAIN * over).clamp(-DOWN_MOST, UP_MOST);
+        let step = (-GAIN * over).clamp(-STEP_MOST, STEP_MOST * self.up);
         let scale = (self.scale * step.exp()).clamp(self.least, self.most);
         if scale == self.scale {
             return None;
@@ -213,17 +253,27 @@ fn card_share_of(text: Option<&str>) -> f32 {
         .map_or(CARD_SHARE, |percent| percent / 100.0)
 }
 
+/// The share of a step down that `LARP_DETAIL_ADAPTIVE_UP` gives a step up
+/// (`0.05` to `1`), else all of it.
+fn up_of(text: Option<&str>) -> f32 {
+    text.and_then(|text| text.trim().parse::<f32>().ok())
+        .filter(|up| up.is_finite() && (0.05..=1.0).contains(up))
+        .unwrap_or(1.0)
+}
+
 struct State {
     governor: Option<Governor>,
     /// When the blocking wait before this one was, and its sleep.
     last: Option<Instant>,
     slept_ms: f32,
-    /// Of the second being counted: the frames' own times, how many, and
+    /// The step being counted: since when, with the card's idle time and
+    /// the draws so far at its start; the frames' own times, how many, and
     /// how many of their waits were late.
+    since: Option<(Instant, Option<u64>, u64)>,
     own_ms: f32,
     frames: u32,
     late: u32,
-    /// The scale last said in the log, and the seconds since.
+    /// The scale last said in the log, and the steps since.
     said: f32,
     quiet: u32,
 }
@@ -232,6 +282,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     governor: None,
     last: None,
     slept_ms: 0.0,
+    since: None,
     own_ms: 0.0,
     frames: 0,
     late: 0,
@@ -256,15 +307,17 @@ pub fn scale(asked: Option<f32>) -> Option<f32> {
     }
     let range = range_of(std::env::var("LARP_DETAIL_ADAPTIVE_RANGE").ok().as_deref());
     let card_share = card_share_of(std::env::var("LARP_DETAIL_ADAPTIVE_CARD").ok().as_deref());
-    let governor = Governor::new(asked.unwrap_or(1.0), range, card_share);
+    let up = up_of(std::env::var("LARP_DETAIL_ADAPTIVE_UP").ok().as_deref());
+    let governor = Governor::new(asked.unwrap_or(1.0), range, card_share, up);
     let scale = governor.scale();
     tracing::info!(
         from = format_args!("{scale:.2}"),
         least = format_args!("{:.2}", governor.least),
         most = format_args!("{:.2}", governor.most),
         card_percent = format_args!("{:.0}", governor.card_share * 100.0),
-        "world detail: held to the card's load (LARP_DETAIL_ADAPTIVE): the title's world LOD scale moves once a \
-         second so that the card's time for a frame stays near that share of the cap's interval"
+        up = format_args!("{:.2}", governor.up),
+        "world detail: held to the card's load (LARP_DETAIL_ADAPTIVE, every half second): the title's world LOD scale \
+         moves so that the card's time for a frame stays near that share of the cap's interval"
     );
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     state.said = scale;
@@ -273,63 +326,77 @@ pub fn scale(asked: Option<f32>) -> Option<f32> {
     Some(scale)
 }
 
+/// The card's time for a frame over a step: `elapsed_ms` of it, of which
+/// the card had nothing of ours to run for the difference of `idle_us`
+/// (the card's idle time at the step's start and at its end; `None` where
+/// either is not counted), over `frames` frames.
+fn card_time(idle_us: Option<(u64, u64)>, elapsed_ms: f32, frames: u32) -> Option<f32> {
+    let (from, to) = idle_us?;
+    if to < from || frames == 0 || !(elapsed_ms > 0.0) {
+        return None;
+    }
+    let busy = (1.0 - (to - from) as f32 / 1000.0 / elapsed_ms).clamp(0.0, 1.0);
+    Some(busy * elapsed_ms / frames as f32)
+}
+
 /// A blocking wait for the flip event is about to sleep `slack` (nothing
-/// when `late`): the frame's own time is the time since the wait before
-/// less that wait's sleep.
-pub(crate) fn flip_wait(slack: Duration, late: bool) {
+/// when `late`), under a cap whose interval is `cap`, the clock `stretched`
+/// over it or not: the frame's own time is the time since the wait before
+/// less that wait's sleep. Every half second of these the scale is judged
+/// anew.
+pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: bool) {
     if !on() {
         return;
     }
     let now = Instant::now();
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let slept_ms = std::mem::replace(&mut state.slept_ms, slack.as_secs_f32() * 1000.0);
-    let Some(last) = state.last.replace(now) else {
+    let period_ms = state
+        .last
+        .replace(now)
+        .map(|last| now.duration_since(last).as_secs_f32() * 1000.0);
+    let counted = period_ms.is_some_and(|ms| ms > 0.0 && ms <= LONGEST_COUNTED_MS);
+    let Some((since, idle_then, drawn_then)) = state.since.filter(|_| counted) else {
+        // The first wait, or one after a pause of another kind: the step
+        // starts here.
+        state.since = Some((now, crate::host::card_idle_us(), crate::draw::drawn()));
+        (state.own_ms, state.frames, state.late) = (0.0, 0, 0);
         return;
     };
-    let period_ms = now.duration_since(last).as_secs_f32() * 1000.0;
-    if period_ms > 0.0 && period_ms <= LONGEST_COUNTED_MS {
-        state.own_ms += (period_ms - slept_ms).max(0.0);
-        state.frames += 1;
-        state.late += u32::from(late);
-    }
-}
-
-/// Once a second, from the frame line: the card's busy share of the frame
-/// time in percent (`None` where it is not counted), the frame time in
-/// milliseconds, and the draws of a frame.
-pub(crate) fn second(busy: Option<f64>, frame_ms: f64, draws: f64) {
-    if !on() {
+    state.own_ms += (period_ms.unwrap_or(0.0) - slept_ms).max(0.0);
+    state.frames += 1;
+    state.late += u32::from(late);
+    let elapsed_ms = now.duration_since(since).as_secs_f32() * 1000.0;
+    if elapsed_ms < STEP_MS {
         return;
     }
-    // The cap's interval (the clock's lock is taken before ours, never inside it).
-    let interval_ms = crate::frame::paced_interval().as_secs_f32() * 1000.0;
-    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     let (own_ms, frames, late) = (state.own_ms, state.frames, state.late);
+    let (idle_now, drawn_now) = (crate::host::card_idle_us(), crate::draw::drawn());
+    state.since = Some((now, idle_now, drawn_now));
     (state.own_ms, state.frames, state.late) = (0.0, 0, 0);
-    let card_ms = busy.map(|busy| ((busy / 100.0).clamp(0.0, 1.0) * frame_ms) as f32);
-    let second = Second {
+    let card_ms = card_time(idle_then.zip(idle_now), elapsed_ms, frames);
+    let draws = drawn_now.saturating_sub(drawn_then) as f32 / frames as f32;
+    let interval_ms = cap.as_secs_f32() * 1000.0;
+    let sample = Sample {
         card_ms,
-        own_ms: (frames > 0).then(|| own_ms / frames as f32),
-        late_share: if frames > 0 {
-            late as f32 / frames as f32
-        } else {
-            0.0
-        },
+        own_ms: Some(own_ms / frames as f32),
+        late_share: late as f32 / frames as f32,
         interval_ms,
-        draws: draws as f32,
+        stretched,
+        draws,
     };
     let Some(governor) = state.governor.as_mut() else {
         return;
     };
-    let moved = governor.second(second);
+    let moved = governor.step(sample);
     let scale = governor.scale();
     if let Some(scale) = moved {
         SCALE.store(scale.to_bits(), Relaxed);
     }
     // Said when it has moved by a twentieth since the last line, and no
-    // more often than every five seconds.
+    // more often than every two and a half seconds.
     state.quiet += 1;
-    if state.quiet >= 5 && (scale / state.said).ln().abs() >= 0.05 {
+    if state.quiet >= 5 && state.said > 0.0 && (scale / state.said).ln().abs() >= 0.05 {
         tracing::info!(
             from = format_args!("{:.2}", state.said),
             to = format_args!("{scale:.2}"),
@@ -337,13 +404,9 @@ pub(crate) fn second(busy: Option<f64>, frame_ms: f64, draws: f64) {
                 "{}",
                 card_ms.map_or_else(|| "unknown".to_owned(), |ms| format!("{ms:.1}"))
             ),
-            own_ms = format_args!(
-                "{}",
-                second
-                    .own_ms
-                    .map_or_else(|| "unknown".to_owned(), |ms| format!("{ms:.1}"))
-            ),
+            own_ms = format_args!("{:.1}", own_ms / frames as f32),
             interval_ms = format_args!("{interval_ms:.1}"),
+            stretched,
             draws = format_args!("{draws:.0}"),
             "world detail: the world LOD scale moved with the card's load"
         );
@@ -354,7 +417,10 @@ pub(crate) fn second(busy: Option<f64>, frame_ms: f64, draws: f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CARD_SHARE, Governor, LEAST, MOST, Second, WARM_UP_S, card_share_of, range_of};
+    use super::{
+        CARD_SHARE, Governor, LEAST, MOST, STEP_MOST, Sample, WARM_UP_STEPS, card_share_of,
+        card_time, range_of, up_of,
+    };
 
     /// A 30 frames a second cap.
     const CAP: f32 = 1000.0 / 30.0;
@@ -376,40 +442,41 @@ mod tests {
         }
     }
 
-    fn second_of(s: Scene, scale: f32) -> Second {
+    fn sample_of(s: Scene, scale: f32) -> Sample {
         let draws = s.draws * scale.sqrt();
         let card = 16.0 + 2.8 * draws / 1000.0;
         let own = 8.0 + 1.6 * draws / 1000.0;
         let late = card.max(own) > CAP;
-        Second {
+        Sample {
             card_ms: s.counted.then_some(card),
             own_ms: Some(own),
             late_share: if late { 1.0 } else { 0.0 },
             interval_ms: CAP,
+            stretched: false,
             draws,
         }
     }
 
-    /// `seconds` of the scene: the scales taken, in order.
-    fn play(g: &mut Governor, s: Scene, seconds: u32) -> Vec<f32> {
-        (0..seconds)
-            .filter_map(|_| g.second(second_of(s, g.scale())))
+    /// `steps` half seconds of the scene: the scales taken, in order.
+    fn play(g: &mut Governor, s: Scene, steps: u32) -> Vec<f32> {
+        (0..steps)
+            .filter_map(|_| g.step(sample_of(s, g.scale())))
             .collect()
     }
 
     fn card_share(g: &Governor, s: Scene) -> f32 {
-        second_of(s, g.scale()).card_ms.unwrap() / CAP
+        sample_of(s, g.scale()).card_ms.unwrap() / CAP
     }
 
     fn governor() -> Governor {
-        Governor::new(1.0, (LEAST, MOST), CARD_SHARE)
+        Governor::new(1.0, (LEAST, MOST), CARD_SHARE, 1.0)
     }
 
     #[test]
     fn a_scene_the_card_has_room_for_leaves_the_detail_at_the_most() {
         // 4000 draws: 27.2 ms on the card, 82% of the interval.
         let mut g = governor();
-        assert_eq!(play(&mut g, scene(4_000.0), 600), vec![]);
+        assert_eq!(play(&mut g, scene(4_000.0), 1_200), vec![]);
         assert_eq!(g.scale(), MOST);
     }
 
@@ -417,34 +484,45 @@ mod tests {
     fn a_heavy_scene_brings_the_detail_down_until_the_card_is_at_its_share_and_then_rests() {
         // 7500 draws: 37 ms on the card at the title's own detail.
         let mut g = governor();
-        let taken = play(&mut g, scene(7_500.0), 30);
+        let taken = play(&mut g, scene(7_500.0), 40);
         assert!(
             !taken.is_empty() && taken.windows(2).all(|w| w[1] < w[0]),
             "{taken:?}"
         );
-        assert!(taken.len() <= 10, "settled within ten seconds: {taken:?}");
+        assert!(taken.len() <= 10, "settled within five seconds: {taken:?}");
         let share = card_share(&g, scene(7_500.0));
-        assert!((0.87..=0.93).contains(&share), "{share} at {}", g.scale());
+        assert!((0.85..=0.93).contains(&share), "{share} at {}", g.scale());
         // And nothing moves any more.
-        assert_eq!(play(&mut g, scene(7_500.0), 600), vec![]);
+        assert_eq!(play(&mut g, scene(7_500.0), 1_200), vec![]);
     }
 
     #[test]
-    fn it_goes_down_quickly_and_up_slowly() {
+    fn it_goes_up_as_quickly_as_it_goes_down() {
         let mut g = governor();
         let down = play(&mut g, scene(9_000.0), 60);
-        // No more than 14% off in a second.
-        assert!(down[0] >= 0.86 && down[0] < 0.87, "{down:?}");
+        // An eighth off in a half second, as a logarithm.
+        assert!((down[0] - (-STEP_MOST).exp()).abs() < 1e-4, "{down:?}");
         let low = g.scale();
-        // The scene gets light: back up by no more than 4.1% a second.
-        let up = play(&mut g, scene(3_000.0), 120);
+        // The scene gets light: back to the most in under four seconds.
+        let up = play(&mut g, scene(3_000.0), 60);
+        assert!((up[0] / low - STEP_MOST.exp()).abs() < 1e-4, "{up:?}");
+        assert!(up.windows(2).all(|w| w[1] > w[0]), "{up:?}");
+        assert!(up.len() <= 8, "{up:?}");
+        assert_eq!(g.scale(), MOST);
+    }
+
+    #[test]
+    fn the_way_up_can_be_made_slower_than_the_way_down() {
+        let mut g = Governor::new(1.0, (LEAST, MOST), CARD_SHARE, 0.25);
+        play(&mut g, scene(9_000.0), 60);
+        let low = g.scale();
+        let up = play(&mut g, scene(3_000.0), 200);
         assert!(
-            up.windows(2).all(|w| w[1] > w[0] && w[1] <= w[0] * 1.0409),
+            (up[0] / low - (STEP_MOST * 0.25).exp()).abs() < 1e-4,
             "{up:?}"
         );
-        assert!(up[0] <= low * 1.0409);
+        assert!(up.len() >= 20, "{up:?}");
         assert_eq!(g.scale(), MOST);
-        assert!(up.len() >= 10, "{up:?}");
     }
 
     #[test]
@@ -452,17 +530,78 @@ mod tests {
         let mut g = governor();
         play(&mut g, scene(20_000.0), 60);
         assert_eq!(g.scale(), LEAST);
-        assert_eq!(play(&mut g, scene(20_000.0), 600), vec![]);
+        assert_eq!(play(&mut g, scene(20_000.0), 1_200), vec![]);
     }
 
     #[test]
     fn a_wider_range_fills_the_card_in_a_light_scene() {
         // 3000 draws: 24.4 ms at the title's own detail, 73% of the interval.
-        let mut g = Governor::new(1.0, (0.4, 2.5), CARD_SHARE);
-        play(&mut g, scene(3_000.0), 120);
+        let mut g = Governor::new(1.0, (0.4, 2.5), CARD_SHARE, 1.0);
+        play(&mut g, scene(3_000.0), 60);
         let share = card_share(&g, scene(3_000.0));
-        assert!((0.87..=0.93).contains(&share), "{share} at {}", g.scale());
+        assert!((0.84..=0.93).contains(&share), "{share} at {}", g.scale());
         assert!(g.scale() > 1.5, "{}", g.scale());
+    }
+
+    #[test]
+    fn a_load_at_the_edge_of_its_share_does_not_move_the_detail_back_and_forth() {
+        // The card's time wanders by 4% around its share from one half
+        // second to the next: nothing moves.
+        let mut g = Governor::new(0.7, (LEAST, MOST), CARD_SHARE, 1.0);
+        let around = |k: u32| Sample {
+            card_ms: Some(CAP * CARD_SHARE * if k % 2 == 0 { 1.025 } else { 0.96 }),
+            own_ms: Some(9.0),
+            late_share: 0.0,
+            interval_ms: CAP,
+            stretched: false,
+            draws: 5_000.0,
+        };
+        for k in 0..600 {
+            assert_eq!(g.step(around(k)), None, "step {k}");
+        }
+    }
+
+    #[test]
+    fn a_load_that_follows_the_detail_a_step_late_is_still_brought_to_rest() {
+        // The world streams in: what a scale costs shows a half second
+        // after it is taken.
+        let mut g = governor();
+        let s = scene(7_500.0);
+        let mut before = g.scale();
+        let mut moves = Vec::new();
+        for _ in 0..240 {
+            let held = g.scale();
+            if let Some(scale) = g.step(sample_of(s, before)) {
+                moves.push(scale);
+            }
+            before = held;
+        }
+        let turns = moves
+            .windows(3)
+            .filter(|w| (w[1] - w[0]) * (w[2] - w[1]) < 0.0)
+            .count();
+        assert!(turns <= 2, "{turns} turns: {moves:?}");
+        assert!(moves.len() <= 14, "{moves:?}");
+        let share = card_share(&g, s);
+        assert!((0.84..=0.94).contains(&share), "{share} at {}", g.scale());
+    }
+
+    #[test]
+    fn while_the_clock_is_stretched_the_card_is_held_a_little_under_its_share() {
+        // 29.5 ms on the card: within its share of the cap's interval, and
+        // more than the clock asks for to go back to the cap.
+        let mut g = Governor::new(0.7, (LEAST, MOST), CARD_SHARE, 1.0);
+        let sample = |stretched| Sample {
+            card_ms: Some(29.5),
+            own_ms: Some(9.0),
+            late_share: 0.0,
+            interval_ms: CAP,
+            stretched,
+            draws: 5_000.0,
+        };
+        assert_eq!(g.step(sample(false)), None);
+        let taken = g.step(sample(true)).expect("it moves");
+        assert!(taken < 0.7, "{taken}");
     }
 
     #[test]
@@ -470,53 +609,56 @@ mod tests {
         // The title's own frames take the interval before the card does.
         let slow_title = |scale: f32| {
             let draws = 6_000.0 * scale.sqrt();
-            Second {
+            Sample {
                 card_ms: Some(10.0 + draws / 1000.0),
                 own_ms: Some(6.0 * draws / 1000.0),
                 late_share: if 6.0 * draws / 1000.0 > CAP { 1.0 } else { 0.0 },
                 interval_ms: CAP,
+                stretched: false,
                 draws,
             }
         };
         let mut g = governor();
-        for _ in 0..60 {
-            g.second(slow_title(g.scale()));
+        for _ in 0..120 {
+            g.step(slow_title(g.scale()));
         }
         let own = slow_title(g.scale()).own_ms.unwrap() / CAP;
-        assert!((0.88..=0.95).contains(&own), "{own} at {}", g.scale());
+        assert!((0.85..=0.95).contains(&own), "{own} at {}", g.scale());
     }
 
     #[test]
     fn frames_that_miss_the_interval_count_as_over_it_whatever_the_times_say() {
         let mut g = governor();
-        let late = Second {
+        let late = Sample {
             card_ms: Some(20.0),
             own_ms: Some(10.0),
             late_share: 0.5,
             interval_ms: CAP,
+            stretched: false,
             draws: 5_000.0,
         };
-        let taken = g.second(late).expect("it moves");
-        assert!(taken < 1.0 && taken > 0.9, "{taken}");
+        let taken = g.step(late).expect("it moves");
+        assert!(taken < 1.0 && taken > 0.85, "{taken}");
     }
 
     #[test]
     fn menus_loads_and_the_first_seconds_of_the_world_are_not_judged() {
         let mut g = governor();
-        let load = Second {
+        let load = Sample {
             card_ms: Some(60.0),
             own_ms: Some(80.0),
             late_share: 1.0,
             interval_ms: CAP,
+            stretched: false,
             draws: 200.0,
         };
-        for _ in 0..120 {
-            assert_eq!(g.second(load), None);
+        for _ in 0..240 {
+            assert_eq!(g.step(load), None);
         }
         // The world comes back heavy: nothing for the warm-up, then down.
-        let taken = play(&mut g, scene(9_000.0), WARM_UP_S);
+        let taken = play(&mut g, scene(9_000.0), WARM_UP_STEPS);
         assert_eq!(taken, vec![]);
-        assert!(g.second(second_of(scene(9_000.0), g.scale())).is_some());
+        assert!(g.step(sample_of(scene(9_000.0), g.scale())).is_some());
     }
 
     #[test]
@@ -526,7 +668,7 @@ mod tests {
             draws: 9_000.0,
             counted: false,
         };
-        assert_eq!(play(&mut g, blind, 600), vec![]);
+        assert_eq!(play(&mut g, blind, 1_200), vec![]);
         assert_eq!(g.scale(), 1.0);
     }
 
@@ -540,15 +682,15 @@ mod tests {
             } else {
                 scene(5_500.0)
             };
-            for _ in 0..60 {
-                g.second(second_of(s, g.scale()));
+            for _ in 0..120 {
+                g.step(sample_of(s, g.scale()));
                 scales.push(g.scale());
             }
-            // By the end of each minute the card is at its share or the
+            // By the end of each minute the card is near its share or the
             // detail at the most.
             let share = card_share(&g, s);
             assert!(
-                (0.87..=0.93).contains(&share) || g.scale() == MOST,
+                (0.84..=0.93).contains(&share) || g.scale() == MOST,
                 "minute {minute}: {share} at {}",
                 g.scale()
             );
@@ -562,36 +704,54 @@ mod tests {
     }
 
     #[test]
+    fn the_cards_time_of_a_step_is_its_busy_share_of_the_frame_time() {
+        // Half a second, 100 ms of it idle, fifteen frames: 80% of 33.3 ms.
+        let ms = card_time(Some((1_000_000, 1_100_000)), 500.0, 15).unwrap();
+        assert!((ms - 0.8 * 500.0 / 15.0).abs() < 1e-3, "{ms}");
+        // Never idle, and idle throughout.
+        assert!((card_time(Some((5, 5)), 500.0, 15).unwrap() - 500.0 / 15.0).abs() < 1e-3);
+        assert_eq!(card_time(Some((0, 900_000)), 500.0, 15), Some(0.0));
+        // Not counted, counted backwards, no frame, no time.
+        assert_eq!(card_time(None, 500.0, 15), None);
+        assert_eq!(card_time(Some((10, 5)), 500.0, 15), None);
+        assert_eq!(card_time(Some((0, 10)), 500.0, 0), None);
+        assert_eq!(card_time(Some((0, 10)), 0.0, 15), None);
+        assert_eq!(card_time(Some((0, 10)), f32::NAN, 15), None);
+    }
+
+    #[test]
     fn values_that_are_no_time_change_nothing_and_the_range_is_kept() {
         let mut g = governor();
         for bad in [f32::NAN, f32::INFINITY, -1.0] {
-            let s = Second {
+            let s = Sample {
                 card_ms: Some(bad),
                 own_ms: Some(bad),
                 late_share: bad,
                 interval_ms: CAP,
+                stretched: false,
                 draws: 5_000.0,
             };
-            assert_eq!(g.second(s), None);
-            let s = Second {
+            assert_eq!(g.step(s), None);
+            let s = Sample {
                 card_ms: Some(40.0),
                 own_ms: None,
                 late_share: 0.0,
                 interval_ms: bad,
+                stretched: false,
                 draws: 5_000.0,
             };
-            assert_eq!(g.second(s), None);
+            assert_eq!(g.step(s), None);
         }
         assert_eq!(g.scale(), 1.0);
         // A range and a start that make no sense are brought to ones that do.
-        let g = Governor::new(f32::NAN, (f32::NAN, f32::NAN), f32::NAN);
+        let g = Governor::new(f32::NAN, (f32::NAN, f32::NAN), f32::NAN, f32::NAN);
         assert!(g.scale() >= LEAST && g.scale() <= MOST);
-        let g = Governor::new(9.0, (0.01, 99.0), 5.0);
+        let g = Governor::new(9.0, (0.01, 99.0), 5.0, 9.0);
         assert_eq!(g.scale(), 4.0);
     }
 
     #[test]
-    fn the_range_and_the_share_are_read_from_their_words() {
+    fn the_range_the_share_and_the_way_up_are_read_from_their_words() {
         assert_eq!(range_of(None), (LEAST, MOST));
         assert_eq!(range_of(Some("0.5-1.5")), (0.5, 1.5));
         assert_eq!(range_of(Some(" 0.3 - 2 ")), (0.3, 2.0));
@@ -604,6 +764,11 @@ mod tests {
         assert_eq!(card_share_of(Some(" 92% ")), 0.92);
         for bad in ["", "abc", "10", "100", "nan"] {
             assert_eq!(card_share_of(Some(bad)), CARD_SHARE, "{bad:?}");
+        }
+        assert_eq!(up_of(None), 1.0);
+        assert_eq!(up_of(Some("0.3")), 0.3);
+        for bad in ["", "abc", "0", "2", "nan"] {
+            assert_eq!(up_of(Some(bad)), 1.0, "{bad:?}");
         }
     }
 }
