@@ -950,6 +950,13 @@ fn lod_say(said: &AtomicU8) -> bool {
 /// (no hook of it in this build).
 pub fn lod_scale_once() {
     let want = LOD_WANT.load(Ordering::Relaxed);
+    // The world's detail held to the card's load (`larp_gpu::detailgov`,
+    // `LARP_DETAIL_ADAPTIVE`; prototype): the scale it moves is held in
+    // place of the option's value, where it starts from, and said by it.
+    if let Some(scale) = larp_gpu::detailgov::scale((want != 0).then(|| f32::from_bits(want))) {
+        let _ = lod_hold(scale.to_bits(), LOD_SCALE_AT.load(Ordering::Relaxed));
+        return;
+    }
     let Some(was) = lod_hold(want, LOD_SCALE_AT.load(Ordering::Relaxed)) else {
         return;
     };

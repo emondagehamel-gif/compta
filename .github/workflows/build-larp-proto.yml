@@ -55,14 +55,15 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --release -p larp-gpu --lib -- adaptive:: steadycap:: frame::tests dlss::tests 2>&1 | tee test.log
+          cargo test --release -p larp-gpu --lib -- adaptive:: steadycap:: detailgov:: frame::tests dlss::tests 2>&1 | tee test.log
+          cargo test --release -p larp-hle --lib -- lod 2>&1 | tee -a test.log
       - name: Publish test log
         if: always()
         shell: bash
         run: |
           [ -f test.log ] || exit 0
           cd out
-          tail -n 120 ../test.log > test-tail.log
+          grep -E '^test |^running|test result|panicked|error' ../test.log | tail -n 160 > test-tail.log
           git add -A
           git commit -q -m "Unit test log"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" larp-proto-out

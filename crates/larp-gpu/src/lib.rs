@@ -54,6 +54,8 @@ pub mod bvh;
 mod adaptive;
 /// A steady frame interval under the frame-rate cap (`LARP_FRAME_RATE_ADAPTIVE=1`; prototype).
 mod steadycap;
+/// The world's detail held to the card's load (`LARP_DETAIL_ADAPTIVE=1`; prototype).
+pub mod detailgov;
 pub mod dlss;
 pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
