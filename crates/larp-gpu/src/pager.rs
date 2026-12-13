@@ -1057,10 +1057,23 @@ fn add(i: usize, n: u64) {
     FRAME[i].fetch_add(n, Relaxed);
 }
 
+/// Hand-outs refused for the title's budget since the start, never taken
+/// back to 0: the world's detail reads it (`crate::detailgov`, prototype),
+/// and goes no higher while the title's streamed memory is full.
+static REFUSED_FOR_BUDGET: AtomicU64 = AtomicU64::new(0);
+
+/// [`REFUSED_FOR_BUDGET`].
+pub(crate) fn refused_for_budget() -> u64 {
+    REFUSED_FOR_BUDGET.load(Relaxed)
+}
+
 /// A hand-out of `bytes` refused for the reason `i` ([`REFUSED_BUDGET`] or
 /// [`REFUSED_ROOM`]): counted, and its bytes summed.
 fn refuse(i: usize, bytes: u64) {
     add(i, 1);
+    if i == REFUSED_BUDGET {
+        REFUSED_FOR_BUDGET.fetch_add(1, Relaxed);
+    }
     add(if i == REFUSED_BUDGET { REFUSED_BUDGET_BYTES } else { REFUSED_ROOM_BYTES }, bytes);
 }
 

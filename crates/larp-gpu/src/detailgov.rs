@@ -81,6 +81,21 @@ const STEP_MOST: f32 = 0.125;
 /// to bring it to its least, with frames late all the while; the player
 /// then asked that the cap's rate be kept before all else.
 const STEP_MOST_LATE: f32 = 0.35;
+/// The title's streamed memory (`crate::pager`) is full where it refused
+/// this many hand-outs for its budget in a half second: the detail goes no
+/// higher, since a higher scale asks for models the pool has no room for.
+/// At [`STREAM_THRASH`] it comes down a step whatever the load. In the runs
+/// where the scale went over the settings' own the pool refused 20 to 115
+/// million hand-outs a minute and frames came late; in the runs that went
+/// well, a quarter of a million to a million.
+const STREAM_FULL: f32 = 5_000.0;
+const STREAM_THRASH: f32 = 50_000.0;
+/// Steps without a step up after a step down, and after one that late
+/// frames or the streamed memory asked for: in the third run the scale
+/// went from 0.45 to 1.40 and back to 0.67 within five seconds, again and
+/// again, each way up bringing the load that took it down.
+const HOLD_AFTER_DOWN: u32 = 6;
+const HOLD_AFTER_LATE: u32 = 10;
 /// The time a step judges, in milliseconds.
 const STEP_MS: f32 = 500.0;
 /// The range of the scale unless `LARP_DETAIL_ADAPTIVE_RANGE` gives one,
@@ -114,6 +129,8 @@ pub(crate) struct Governor {
     /// or the title's own, over its share of the interval; `None` where it
     /// judged nothing ([`crate::qualitytiers`] goes by it).
     judged: Option<f32>,
+    /// Steps left without a step up ([`HOLD_AFTER_DOWN`]).
+    hold: u32,
 }
 
 /// A step's worth of the title's frames, as the pacing clock and the
@@ -134,6 +151,11 @@ pub(crate) struct Sample {
     pub(crate) stretched: bool,
     /// The draws of a frame.
     pub(crate) draws: f32,
+    /// The hand-outs the title's streamed memory refused for its budget in
+    /// the step, as a count for a half second.
+    pub(crate) refused: f32,
+    /// Frame generation shows pictures between the title's.
+    pub(crate) generated: bool,
 }
 
 impl Governor {
@@ -175,6 +197,7 @@ impl Governor {
             world: true,
             warm_up: 0,
             judged: None,
+            hold: 0,
         }
     }
 
@@ -203,7 +226,13 @@ impl Governor {
             self.card_share
         };
         let mut load = card / (s.interval_ms * share);
-        if let Some(own) = s.own_ms.filter(|ms| ms.is_finite() && *ms >= 0.0) {
+        // Under frame generation the title's present shows the pictures
+        // that still wait, so its own time is no measure of its work: 17 to
+        // 48 ms a frame in the run that had it on, against 6 to 11 before.
+        if let Some(own) = s
+            .own_ms
+            .filter(|ms| ms.is_finite() && *ms >= 0.0 && !s.generated)
+        {
             load = load.max(own / (s.interval_ms * OWN_SHARE));
         }
         if s.late_share.is_finite() && s.late_share >= LATE_SHARE {
@@ -230,23 +259,55 @@ impl Governor {
         }
         let load = self.load(s)?;
         self.judged = Some(load);
+        self.hold = self.hold.saturating_sub(1);
         let over = load.max(f32::MIN_POSITIVE).ln();
-        if over < DEAD_OVER && over > -DEAD_UNDER {
-            return None;
-        }
-        let down_most = if load >= LATE_LOAD {
-            STEP_MOST_LATE
+        let mut step = if over < DEAD_OVER && over > -DEAD_UNDER {
+            0.0
         } else {
-            STEP_MOST
+            // The quick way down is for a card that is itself over: frames
+            // late for another reason are not helped by less to draw.
+            let card_over = s
+                .card_ms
+                .is_some_and(|card| card >= s.interval_ms * self.card_share * LATE_LOAD);
+            let down_most = if card_over { STEP_MOST_LATE } else { STEP_MOST };
+            (-GAIN * over).clamp(-down_most, STEP_MOST * self.up)
         };
-        let step = (-GAIN * over).clamp(-down_most, STEP_MOST * self.up);
+        let refused = if s.refused.is_finite() {
+            s.refused
+        } else {
+            0.0
+        };
+        if refused >= STREAM_THRASH {
+            step = step.min(-STEP_MOST);
+        } else if refused >= STREAM_FULL || self.hold > 0 {
+            step = step.min(0.0);
+        }
+        if step < 0.0 {
+            self.hold = if load >= LATE_LOAD || refused >= STREAM_THRASH {
+                HOLD_AFTER_LATE
+            } else {
+                HOLD_AFTER_DOWN
+            };
+        }
         let scale = (self.scale * step.exp()).clamp(self.least, self.most);
-        if scale == self.scale {
+        if step == 0.0 || scale == self.scale {
             return None;
         }
         self.scale = scale;
         Some(scale)
     }
+
+    /// Whether the title's streamed memory was full in the step `s`: the
+    /// detail went no higher for it ([`STREAM_FULL`]).
+    pub(crate) fn streaming_full(s: Sample) -> bool {
+        s.refused.is_finite() && s.refused >= STREAM_FULL
+    }
+}
+
+/// Whether frame generation shows pictures between the title's now, by
+/// either of the layer's paths.
+pub(crate) fn generating() -> bool {
+    crate::dlssfg::running().is_some() || crate::slfg::shown_per_frame() > 1
 }
 
 /// `LARP_DETAIL_ADAPTIVE`, read once.
@@ -304,6 +365,9 @@ struct State {
     /// another kind included ([`crate::qualitytiers`] says it beside a
     /// change of tier).
     longest_ms: f32,
+    /// The streamed memory's refusals at the last step
+    /// (`crate::pager::refused_for_budget`).
+    refused: u64,
     /// The scale last said in the log, and the steps since.
     said: f32,
     quiet: u32,
@@ -318,6 +382,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     frames: 0,
     late: 0,
     longest_ms: 0.0,
+    refused: 0,
     said: 0.0,
     quiet: 0,
 });
@@ -412,6 +477,8 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
     let card_ms = card_time(idle_then.zip(idle_now), elapsed_ms, frames);
     let draws = drawn_now.saturating_sub(drawn_then) as f32 / frames as f32;
     let interval_ms = cap.as_secs_f32() * 1000.0;
+    let refused_now = crate::pager::refused_for_budget();
+    let refused = refused_now.saturating_sub(std::mem::replace(&mut state.refused, refused_now));
     let sample = Sample {
         card_ms,
         own_ms: Some(own_ms / frames as f32),
@@ -419,6 +486,8 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
         interval_ms,
         stretched,
         draws,
+        refused: refused as f32 * STEP_MS / elapsed_ms.max(1.0),
+        generated: generating(),
     };
     let Some(governor) = state.governor.as_mut() else {
         return;
@@ -435,6 +504,7 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
         least: governor.least,
         most: governor.most,
         stretched,
+        streaming_full: Governor::streaming_full(sample),
     };
     let share_ms = interval_ms * governor.card_share;
     let longest_ms = std::mem::take(&mut state.longest_ms);
@@ -464,8 +534,9 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
 #[cfg(test)]
 mod tests {
     use super::{
-        CARD_SHARE, Governor, LEAST, MOST, STEP_MOST, STEP_MOST_LATE, Sample, WARM_UP_STEPS,
-        card_share_of, card_time, range_of, up_of,
+        CARD_SHARE, Governor, HOLD_AFTER_DOWN, HOLD_AFTER_LATE, LEAST, MOST, STEP_MOST,
+        STEP_MOST_LATE, STREAM_FULL, STREAM_THRASH, Sample, WARM_UP_STEPS, card_share_of,
+        card_time, range_of, up_of,
     };
 
     /// A 30 frames a second cap.
@@ -500,6 +571,8 @@ mod tests {
             interval_ms: CAP,
             stretched: false,
             draws,
+            refused: 0.0,
+            generated: false,
         }
     }
 
@@ -575,6 +648,137 @@ mod tests {
         assert_eq!(g.scale(), LEAST);
     }
 
+    /// A half second of 5000 draws with the card at `card_ms`, the title's
+    /// own time at 9 ms and no frame late.
+    fn at(card_ms: f32) -> Sample {
+        Sample {
+            card_ms: Some(card_ms),
+            own_ms: Some(9.0),
+            late_share: 0.0,
+            interval_ms: CAP,
+            stretched: false,
+            draws: 5_000.0,
+            refused: 0.0,
+            generated: false,
+        }
+    }
+
+    /// The scale goes no higher while the title's streamed memory refuses
+    /// hand-outs for its budget, and comes down where it refuses them by
+    /// the tens of thousands, whatever the card's load: a higher scale asks
+    /// for models the pool has no room for.
+    #[test]
+    fn the_detail_goes_no_higher_while_the_streamed_memory_is_full_and_comes_down_where_it_is_far_over()
+     {
+        let mut g = Governor::new(0.75, (LEAST, 1.5), CARD_SHARE, 1.0);
+        // A light scene, the card at two thirds of its share.
+        let light = at(20.0);
+        let full = Sample {
+            refused: STREAM_FULL,
+            ..light
+        };
+        for _ in 0..200 {
+            assert_eq!(g.step(full), None);
+        }
+        assert!(Governor::streaming_full(full));
+        assert!(!Governor::streaming_full(light));
+        // Far over: an eighth down a step, to the least.
+        let thrash = Sample {
+            refused: STREAM_THRASH,
+            ..light
+        };
+        let first = g.step(thrash).expect("it comes down");
+        assert!((first / 0.75 - (-STEP_MOST).exp()).abs() < 1e-4, "{first}");
+        for _ in 0..40 {
+            let _ = g.step(thrash);
+        }
+        assert_eq!(g.scale(), LEAST);
+        // With the card at its share too (nothing would move by the load).
+        let mut g = Governor::new(0.75, (LEAST, 1.5), CARD_SHARE, 1.0);
+        let at_share = Sample {
+            refused: STREAM_THRASH,
+            ..at(CAP * CARD_SHARE)
+        };
+        assert!(g.step(at_share).is_some_and(|scale| scale < 0.75));
+        // No refusals: up, once the wait after a way down is over. A count
+        // that is no number is none.
+        for _ in 0..HOLD_AFTER_LATE {
+            let _ = g.step(light);
+        }
+        let none = Sample {
+            refused: f32::NAN,
+            ..light
+        };
+        assert!(g.step(none).is_some_and(|scale| scale > g.least));
+    }
+
+    /// After a step down the scale waits before it goes up again, longer
+    /// where late frames took it down: in one run it went from 0.45 to 1.40
+    /// and back to 0.67 within five seconds, again and again.
+    #[test]
+    fn after_a_step_down_the_detail_waits_before_it_goes_up_again() {
+        let mut g = Governor::new(1.0, (LEAST, 1.5), CARD_SHARE, 1.0);
+        // 5% over its share: a step down by the load.
+        assert!(
+            g.step(at(CAP * CARD_SHARE * 1.05))
+                .is_some_and(|scale| scale < 1.0)
+        );
+        let low = g.scale();
+        // The scene gets light at once: nothing for three seconds, then up.
+        let light = at(20.0);
+        for step in 1..HOLD_AFTER_DOWN {
+            assert_eq!(g.step(light), None, "step {step}");
+        }
+        assert!(g.step(light).is_some_and(|scale| scale > low));
+        // Late frames: five seconds.
+        let mut g = Governor::new(1.0, (LEAST, 1.5), CARD_SHARE, 1.0);
+        let late = Sample {
+            late_share: 1.0,
+            ..at(CAP * 1.2)
+        };
+        assert!(g.step(late).is_some_and(|scale| scale < 1.0));
+        let low = g.scale();
+        for step in 1..HOLD_AFTER_LATE {
+            assert_eq!(g.step(light), None, "step {step}");
+        }
+        assert!(g.step(light).is_some_and(|scale| scale > low));
+        // The way down is not waited for.
+        let mut g = Governor::new(1.0, (LEAST, 1.5), CARD_SHARE, 1.0);
+        let over = at(CAP * CARD_SHARE * 1.05);
+        let first = g.step(over).expect("down");
+        assert!(g.step(over).is_some_and(|scale| scale < first));
+    }
+
+    /// Under frame generation the title's present shows the pictures that
+    /// still wait, so its own time is not its work: 45 ms of it with the
+    /// card at two thirds of its share is no load.
+    #[test]
+    fn under_frame_generation_the_titles_own_time_is_not_counted_as_load() {
+        let waiting = Sample {
+            own_ms: Some(45.0),
+            ..at(20.0)
+        };
+        let mut g = Governor::new(1.0, (LEAST, 1.5), CARD_SHARE, 1.0);
+        assert!(g.step(waiting).is_some_and(|scale| scale < 1.0));
+        assert!(g.judged().is_some_and(|load| load > 1.4));
+        let mut g = Governor::new(1.0, (LEAST, 1.5), CARD_SHARE, 1.0);
+        let generated = Sample {
+            generated: true,
+            ..waiting
+        };
+        assert!(g.step(generated).is_some_and(|scale| scale > 1.0));
+        assert!(g.judged().is_some_and(|load| load < 0.7));
+        // Frames that are late still count, by the card's time or by none.
+        let late = Sample {
+            late_share: 1.0,
+            ..generated
+        };
+        let mut g = Governor::new(1.0, (LEAST, 1.5), CARD_SHARE, 1.0);
+        let taken = g.step(late).expect("it moves");
+        // An eighth, not three tenths: the card itself is not over.
+        assert!((taken - (-STEP_MOST).exp()).abs() < 1e-4, "{taken}");
+    }
+
     #[test]
     fn the_way_up_can_be_made_slower_than_the_way_down() {
         let mut g = Governor::new(1.0, (LEAST, MOST), CARD_SHARE, 0.25);
@@ -619,6 +823,8 @@ mod tests {
             interval_ms: CAP,
             stretched: false,
             draws: 5_000.0,
+            refused: 0.0,
+            generated: false,
         };
         for k in 0..600 {
             assert_eq!(g.step(around(k)), None, "step {k}");
@@ -662,6 +868,8 @@ mod tests {
             interval_ms: CAP,
             stretched,
             draws: 5_000.0,
+            refused: 0.0,
+            generated: false,
         };
         assert_eq!(g.step(sample(false)), None);
         let taken = g.step(sample(true)).expect("it moves");
@@ -680,6 +888,8 @@ mod tests {
                 interval_ms: CAP,
                 stretched: false,
                 draws,
+                refused: 0.0,
+                generated: false,
             }
         };
         let mut g = governor();
@@ -700,6 +910,8 @@ mod tests {
             interval_ms: CAP,
             stretched: false,
             draws: 5_000.0,
+            refused: 0.0,
+            generated: false,
         };
         let taken = g.step(late).expect("it moves");
         assert!(taken < 1.0 && taken > 0.85, "{taken}");
@@ -715,6 +927,8 @@ mod tests {
             interval_ms: CAP,
             stretched: false,
             draws: 200.0,
+            refused: 0.0,
+            generated: false,
         };
         for _ in 0..240 {
             assert_eq!(g.step(load), None);
@@ -794,6 +1008,8 @@ mod tests {
                 interval_ms: CAP,
                 stretched: false,
                 draws: 5_000.0,
+                refused: 0.0,
+                generated: false,
             };
             assert_eq!(g.step(s), None);
             let s = Sample {
@@ -803,6 +1019,8 @@ mod tests {
                 interval_ms: bad,
                 stretched: false,
                 draws: 5_000.0,
+                refused: 0.0,
+                generated: false,
             };
             assert_eq!(g.step(s), None);
         }

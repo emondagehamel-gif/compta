@@ -407,18 +407,102 @@ impl Controller {
 }
 
 /// `LARP_FRAME_RATE_ADAPTIVE`, read once.
-fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let on = larp_core::switch::on("LARP_FRAME_RATE_ADAPTIVE");
-        if on {
-            tracing::info!(
+/// What `LARP_FRAME_RATE_ADAPTIVE` asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Off,
+    /// This module's interval, whenever the title's frames do not fit the
+    /// cap's.
+    Always,
+    /// [`crate::fgcadence`]'s, while frame generation runs.
+    Generated,
+}
+
+/// `LARP_FRAME_RATE_ADAPTIVE`'s word: `fg` for [`Mode::Generated`], else
+/// as a switch.
+fn mode_of(text: Option<&str>, switched_on: bool) -> Mode {
+    match text.map(|text| text.trim().to_ascii_lowercase()).as_deref() {
+        Some("fg") => Mode::Generated,
+        _ if switched_on => Mode::Always,
+        _ => Mode::Off,
+    }
+}
+
+fn mode() -> Mode {
+    static MODE: OnceLock<Mode> = OnceLock::new();
+    *MODE.get_or_init(|| {
+        let mode = mode_of(
+            std::env::var("LARP_FRAME_RATE_ADAPTIVE").ok().as_deref(),
+            larp_core::switch::on("LARP_FRAME_RATE_ADAPTIVE"),
+        );
+        match mode {
+            Mode::Always => tracing::info!(
                 "frame pacing: steady interval on (LARP_FRAME_RATE_ADAPTIVE, second version): where the title's frames \
                  do not fit the cap's interval, the clock takes the interval they do fit, by the title's own time for a \
                  frame and the card's busy share, and the cap's again when they do"
-            );
+            ),
+            Mode::Generated => tracing::info!(
+                "frame pacing: steady interval for frame generation on (LARP_FRAME_RATE_ADAPTIVE=fg): while frames \
+                 are generated and the title's do not fit the cap's interval, the clock takes the interval they took, \
+                 and tries a faster one after seconds without a late frame"
+            ),
+            Mode::Off => {}
         }
-        on
+        mode
+    })
+}
+
+fn on() -> bool {
+    mode() == Mode::Always
+}
+
+/// [`crate::fgcadence`]'s state: the decision, and the last wait's time
+/// and count of draws.
+struct Generated {
+    cadence: crate::fgcadence::Cadence,
+    last: Option<(Instant, u64)>,
+}
+
+static GENERATED: Mutex<Option<Generated>> = Mutex::new(None);
+
+/// Under this many draws between two waits the title is in a menu, a load
+/// or a cut.
+const GENERATED_WORLD_DRAWS: u64 = 1_000;
+
+/// [`flip_wait`] for [`Mode::Generated`].
+fn generated_wait(late: bool, cap: Duration) -> Option<Duration> {
+    let now = Instant::now();
+    let drawn = crate::draw::drawn();
+    let cap_ms = cap.as_secs_f32() * 1000.0;
+    let (taken, was) = {
+        let mut guard = GENERATED.lock().unwrap_or_else(|e| e.into_inner());
+        let state = guard.get_or_insert_with(|| Generated {
+            cadence: crate::fgcadence::Cadence::default(),
+            last: None,
+        });
+        let (last, drawn_then) = state.last.replace((now, drawn))?;
+        let was = state.cadence.interval_ms(cap_ms);
+        let taken = state.cadence.wait(crate::fgcadence::Wait {
+            period_ms: now.duration_since(last).as_secs_f32() * 1000.0,
+            late,
+            cap_ms,
+            world: drawn.saturating_sub(drawn_then) >= GENERATED_WORLD_DRAWS,
+            generating: crate::detailgov::generating(),
+        });
+        (taken, was)
+    };
+    let (interval_ms, why) = taken?;
+    tracing::info!(
+        from_fps = format_args!("{:.1}", 1000.0 / was),
+        to_fps = format_args!("{:.1}", 1000.0 / interval_ms),
+        cap_fps = format_args!("{:.1}", 1000.0 / cap_ms),
+        "frame pacing: steady interval for frame generation: {}",
+        why.text()
+    );
+    Some(if interval_ms <= cap_ms {
+        cap
+    } else {
+        Duration::from_secs_f32(interval_ms / 1000.0)
     })
 }
 
@@ -454,6 +538,9 @@ pub(crate) fn second(busy: Option<f64>, frame_ms: f64, draws: f64) {
 /// the clock is to take from now on, when it changes; `cap` itself for no
 /// stretch.
 pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration) -> Option<Duration> {
+    if mode() == Mode::Generated {
+        return generated_wait(late, cap);
+    }
     if !on() {
         return None;
     }
@@ -501,6 +588,16 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::{Controller, FLOOR_RATE, SETTLE_MS, WARM_UP_MS, Why};
+
+    #[test]
+    fn the_word_fg_asks_for_the_interval_of_frame_generation_alone() {
+        use super::{Mode, mode_of};
+        assert_eq!(mode_of(None, false), Mode::Off);
+        assert_eq!(mode_of(Some("0"), false), Mode::Off);
+        assert_eq!(mode_of(Some("1"), true), Mode::Always);
+        assert_eq!(mode_of(Some(" FG "), false), Mode::Generated);
+        assert_eq!(mode_of(Some("fg"), true), Mode::Generated);
+    }
 
     /// A 30 frames a second cap.
     const CAP: f32 = 1000.0 / 30.0;

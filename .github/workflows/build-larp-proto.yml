@@ -55,7 +55,7 @@ jobs:
         shell: bash
         run: |
           set -o pipefail
-          cargo test --release -p larp-gpu --lib -- adaptive:: steadycap:: detailgov:: qualitytiers:: frame::tests dlss::tests 2>&1 | tee test.log
+          cargo test --release -p larp-gpu --lib -- adaptive:: steadycap:: detailgov:: qualitytiers:: fgcadence:: frame::tests dlss::tests 2>&1 | tee test.log
           cargo test --release -p larp-hle --lib -- settings:: 2>&1 | tee -a test.log
       - name: Publish test log
         if: always()
@@ -63,7 +63,7 @@ jobs:
         run: |
           [ -f test.log ] || exit 0
           cd out
-          grep -E '^running|test result|panicked|FAILED|failed|^error|^test (qualitytiers|detailgov|steadycap|adaptive|settings::tiers|settings::tests::(a_quality_tier|[a-z_]*lod))' ../test.log | tail -n 300 > test-tail.log
+          grep -E '^running|test result|panicked|FAILED|failed|^error|^test (qualitytiers|detailgov|steadycap|fgcadence|adaptive|settings::tiers|settings::tests::(a_quality_tier|[a-z_]*lod))' ../test.log | tail -n 300 > test-tail.log
           git add -A
           git commit -q -m "Unit test log"
           git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" larp-proto-out

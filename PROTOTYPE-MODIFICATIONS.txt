@@ -63,6 +63,15 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
       (LARP_QUALITY_ADAPTIVE_ECONOMY), taken where the detail is at its least and the
       card still over its share, so that the cap's rate is kept; and the detail comes
       down by up to three tenths a half second where frames are late.
+      Seventh build (after a run of the sixth with DLSS frame generation on, found
+      not fluid): the detail goes no higher while the title's streamed memory refuses
+      hand-outs and waits after a step down before it goes up (it went up and down
+      every five seconds, with 88 million refusals in a minute); no cheaper tier in
+      the world's first seconds (all four were taken five seconds after the world
+      came, and kept); under frame generation the title's own time is not counted as
+      load; and LARP_FRAME_RATE_ADAPTIVE=fg, a steady interval while frame generation
+      runs (new file crates/larp-gpu/src/fgcadence.rs), which goes by late frames
+      alone and finds the rate by trying.
       New files crates/larp-gpu/src/qualitytiers.rs and
       crates/larp-hle/src/settings/tiers.rs; changes in detailgov.rs and
       crates/larp-hle/src/settings.rs.

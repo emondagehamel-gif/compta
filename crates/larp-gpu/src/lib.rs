@@ -53,6 +53,7 @@ pub mod bvh;
 /// An adaptive render scale for the layer's upscalers (`LARP_UPSCALER_ADAPTIVE=1`; prototype).
 mod adaptive;
 /// A steady frame interval under the frame-rate cap (`LARP_FRAME_RATE_ADAPTIVE=1`; prototype).
+mod fgcadence;
 mod steadycap;
 /// The world's detail held to the card's load (`LARP_DETAIL_ADAPTIVE=1`; prototype).
 pub mod detailgov;

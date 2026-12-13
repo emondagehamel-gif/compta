@@ -34,14 +34,18 @@
 //!   scale nears its least or the steady interval ([`crate::steadycap`])
 //!   has stretched the clock;
 //! - down under 0 where the scale is at its least and the card still over
-//!   its share: a tier after a second of it, at once where frames are late,
-//!   several where it is far over; back up once the scale has come far
+//!   its share, once the world's first seconds are behind (in its second
+//!   run every tier was taken while the world still streamed in, and kept
+//!   for the rest of it): a tier after a second of it, at once where frames
+//!   are late, two where it is far over; back up once the scale has come far
 //!   enough off its least for what the tier saved, and kept there for
 //!   seconds, several at once where the card has room for all they saved.
 //!
 //! A tier up that is taken back within seconds waits twice as long the next
 //! time, and what a tier was seen to cost or save is what must be there to
-//! spare before it is taken again.
+//! spare before it is taken again. No tier goes up while the title's
+//! streamed memory is full (`crate::pager`): what a better value asks to
+//! be streamed in has no room there.
 //!
 //! None of these options is tested on this host by the project (its menu
 //! lists them as untested), so every change says what it found: the card's
@@ -102,12 +106,14 @@ const OVER: f32 = 1.08;
 /// taken where the load has been this or more for [`ECONOMY_AFTER`] half
 /// seconds (the card over its share by more than the detail's dead band,
 /// and nothing left of the detail to answer with), at once where it is
-/// [`OVER`]; two of them at [`ECONOMY_TWO`], all of them at
-/// [`ECONOMY_ALL`].
+/// [`OVER`]; two of them at [`ECONOMY_TWO`]. None before the world has been
+/// judged for [`ECONOMY_SETTLED`] half seconds in a row (10 s, after the
+/// 5 the detail leaves out itself): what it streams in at first is a load
+/// that goes by itself.
 const ECONOMY_OVER: f32 = 1.06;
 const ECONOMY_AFTER: u32 = 2;
 const ECONOMY_TWO: f32 = 1.12;
-const ECONOMY_ALL: f32 = 1.25;
+const ECONOMY_SETTLED: u32 = 20;
 /// A tier under 0 is given back where the load is no more than this (the
 /// detail's dead band) and the scale at least its least times
 /// `exp(RELEASE_GAIN * saved)`, `saved` being what the tier was seen to
@@ -134,6 +140,9 @@ pub(crate) struct Look {
     pub(crate) most: f32,
     /// The steady interval has the clock stretched.
     pub(crate) stretched: bool,
+    /// The title's streamed memory refused hand-outs for its budget in the
+    /// half second ([`crate::detailgov`]'s count).
+    pub(crate) streaming_full: bool,
 }
 
 /// Why a tier was taken.
@@ -188,6 +197,8 @@ pub(crate) struct Tiers {
     up_after: u32,
     /// Half seconds since the last tier up.
     since_up: u32,
+    /// Half seconds judged in a row ([`ECONOMY_SETTLED`]).
+    judged: u32,
     /// What the step from a tier to the one over it was seen to cost, as a
     /// part of the card's share ([`edge`]); 0 where nothing was seen yet.
     cost: [f32; 2 * TIERS_MOST],
@@ -206,6 +217,7 @@ impl Tiers {
             settle: 0,
             up_after: UP_AFTER,
             since_up: u32::MAX,
+            judged: 0,
             cost: [0.0; 2 * TIERS_MOST],
         }
     }
@@ -258,9 +270,10 @@ impl Tiers {
             && l.least > 0.0
             && l.most > 0.0;
         let Some(load) = l.load.filter(|load| load.is_finite() && ranged) else {
-            (self.room, self.low, self.over) = (0, 0, 0);
+            (self.room, self.low, self.over, self.judged) = (0, 0, 0, 0);
             return None;
         };
+        self.judged = self.judged.saturating_add(1);
         let near_least = l.scale <= l.least * NEAR_LEAST;
         if self.tier > 0 {
             let all = if l.stretched {
@@ -291,17 +304,16 @@ impl Tiers {
             return None;
         }
         self.low = 0;
-        if self.tier <= 0 && self.tier > -self.bottom && near_least && load >= ECONOMY_OVER {
+        if self.tier <= 0
+            && self.tier > -self.bottom
+            && self.judged >= ECONOMY_SETTLED
+            && near_least
+            && load >= ECONOMY_OVER
+        {
             self.room = 0;
             self.over += 1;
             if load >= OVER || self.over >= ECONOMY_AFTER {
-                let by = if load >= ECONOMY_ALL {
-                    self.bottom
-                } else if load >= ECONOMY_TWO {
-                    2
-                } else {
-                    1
-                };
+                let by = if load >= ECONOMY_TWO { 2 } else { 1 };
                 let to = (self.tier - by).max(-self.bottom);
                 return Some((self.down_to(to, SETTLE_ECONOMY), Why::CardOver));
             }
@@ -320,7 +332,7 @@ impl Tiers {
                 Why::Room,
             )
         };
-        if may && !l.stretched {
+        if may && !l.stretched && !l.streaming_full {
             self.room += 1;
             if self.room >= self.up_after {
                 let mut to = self.tier + 1;
@@ -720,9 +732,9 @@ pub(crate) fn step(look: Look, card_ms: Option<f32>, share_ms: f32, draws: f32, 
 #[cfg(test)]
 mod tests {
     use super::{
-        AFTER_STEPS, DOWN_AFTER, ECONOMY_AFTER, ECONOMY_OVER, FAILED_WITHIN, Figures, Finding,
-        Look, OVER, ROOM, SETTLE_DOWN, SETTLE_ECONOMY, SETTLE_UP, SKIP_STEPS, Tiers, UP_AFTER,
-        Watch, Why, cost_of, most_of,
+        AFTER_STEPS, DOWN_AFTER, ECONOMY_AFTER, ECONOMY_OVER, ECONOMY_SETTLED, FAILED_WITHIN,
+        Figures, Finding, Look, OVER, ROOM, SETTLE_DOWN, SETTLE_ECONOMY, SETTLE_UP, SKIP_STEPS,
+        Tiers, UP_AFTER, Watch, Why, cost_of, most_of,
     };
 
     const LEAST: f32 = 0.4;
@@ -735,7 +747,16 @@ mod tests {
             least: LEAST,
             most: MOST,
             stretched: false,
+            streaming_full: false,
         }
+    }
+
+    /// Tiers with the world's first seconds behind them: ten seconds of a
+    /// scene that asks for nothing.
+    fn settled(top: u32, bottom: u32) -> Tiers {
+        let mut t = Tiers::new(top, bottom);
+        assert_eq!(play(&mut t, look(1.0, 0.7), ECONOMY_SETTLED), vec![]);
+        t
     }
 
     /// `steps` half seconds of the same look: the tiers taken, in order.
@@ -921,10 +942,10 @@ mod tests {
             assert_eq!(play(&mut t, l, 50), vec![], "{bad}");
         }
         assert_eq!(t.tier(), 1);
-        // A second over at the detail's least, cut by a menu, is no second.
-        let mut t = Tiers::new(3, 4);
+        // A half second over at the detail's least is no second of it.
+        let mut t = settled(3, 4);
         assert_eq!(t.step(look(ECONOMY_OVER, LEAST)), None);
-        assert_eq!(t.step(menu), None);
+        assert_eq!(t.step(look(1.0, LEAST)), None);
         assert_eq!(t.step(look(ECONOMY_OVER, LEAST)), None);
         assert_eq!(t.tier(), 0);
     }
@@ -938,6 +959,7 @@ mod tests {
             least: 0.75,
             most: 0.75,
             stretched: false,
+            streaming_full: false,
         };
         assert_eq!(play(&mut t, pinned, 1_000), vec![]);
         // And a ladder with no tier takes none.
@@ -974,7 +996,7 @@ mod tests {
 
     #[test]
     fn the_card_over_its_share_at_the_details_least_takes_a_cheaper_tier_after_a_second() {
-        let mut t = Tiers::new(3, 3);
+        let mut t = settled(3, 3);
         // 7% over its share with nothing left of the detail: a second of it.
         let over = look(1.07, LEAST);
         assert_eq!(play(&mut t, over, ECONOMY_AFTER - 1), vec![]);
@@ -989,7 +1011,7 @@ mod tests {
         assert_eq!(play(&mut t, over, 400), vec![-3]);
         assert_eq!(t.tier(), -3);
         // Within the detail's dead band of its share: none.
-        let mut t = Tiers::new(3, 3);
+        let mut t = settled(3, 3);
         assert_eq!(play(&mut t, look(1.04, LEAST), 400), vec![]);
         // Over, and the detail not at its least yet: the detail goes first.
         assert_eq!(play(&mut t, look(1.2, LEAST * 1.1), 400), vec![]);
@@ -1001,34 +1023,70 @@ mod tests {
         assert_eq!(t.tier(), 0);
     }
 
+    /// The world's first seconds are not judged for a cheaper tier: what it
+    /// streams in then is a load that goes by itself (in one run every tier
+    /// was taken five seconds after the world came, and kept for the rest
+    /// of the run).
     #[test]
-    fn late_frames_at_the_details_least_take_a_cheaper_tier_at_once_and_a_card_far_over_several() {
+    fn no_cheaper_tier_is_taken_in_the_worlds_first_ten_seconds() {
         let mut t = Tiers::new(3, 4);
+        let entry = look(1.4, LEAST);
+        assert_eq!(play(&mut t, entry, ECONOMY_SETTLED - 1), vec![]);
+        // Still as heavy after them: then it is the scene.
+        assert_eq!(t.step(entry), Some((-2, Why::CardOver)));
+        // A menu or a load starts them anew.
+        let mut t = settled(3, 4);
+        let menu = Look {
+            load: None,
+            ..look(0.0, LEAST)
+        };
+        assert_eq!(t.step(menu), None);
+        assert_eq!(play(&mut t, entry, ECONOMY_SETTLED - 1), vec![]);
+        assert_eq!(t.step(entry), Some((-2, Why::CardOver)));
+        // A tier taken before the menu is kept through it.
+        assert_eq!(play(&mut t, menu, 50), vec![]);
+        assert_eq!(t.tier(), -2);
+    }
+
+    #[test]
+    fn late_frames_at_the_details_least_take_a_cheaper_tier_at_once_and_a_card_far_over_two() {
+        let mut t = settled(3, 4);
         assert_eq!(t.step(look(OVER, LEAST)), Some((-1, Why::CardOver)));
-        // A card 15% over its share: two tiers at once.
-        let mut t = Tiers::new(3, 4);
-        assert_eq!(t.step(look(1.15, LEAST)), Some((-2, Why::CardOver)));
-        assert_eq!(play(&mut t, look(1.15, LEAST), SETTLE_ECONOMY), vec![]);
-        assert_eq!(t.step(look(1.15, LEAST)), Some((-4, Why::CardOver)));
-        // 30% over: every tier there is.
-        let mut t = Tiers::new(3, 4);
-        assert_eq!(t.step(look(1.3, LEAST)), Some((-4, Why::CardOver)));
-        assert_eq!(
-            play(&mut t, look(1.3, LEAST), 400),
-            vec![],
-            "none under the last"
-        );
+        // A card 15% over its share, or 30%: two tiers at once, and two
+        // more once what they saved was seen not to be enough.
+        for load in [1.15, 1.3] {
+            let mut t = settled(3, 4);
+            assert_eq!(t.step(look(load, LEAST)), Some((-2, Why::CardOver)));
+            assert_eq!(play(&mut t, look(load, LEAST), SETTLE_ECONOMY), vec![]);
+            assert_eq!(t.step(look(load, LEAST)), Some((-4, Why::CardOver)));
+            assert_eq!(
+                play(&mut t, look(load, LEAST), 400),
+                vec![],
+                "none under the last"
+            );
+        }
         // From a tier over the settings' own: those first, then the cheaper.
-        let mut t = Tiers::new(3, 4);
+        let mut t = settled(3, 4);
         assert_eq!(play(&mut t, look(0.7, MOST), 100), vec![1, 2, 3]);
         assert_eq!(t.step(look(1.3, MOST)), Some((0, Why::FramesLate)));
         assert_eq!(play(&mut t, look(1.3, LEAST), SETTLE_DOWN), vec![]);
-        assert_eq!(t.step(look(1.3, LEAST)), Some((-4, Why::CardOver)));
+        assert_eq!(t.step(look(1.3, LEAST)), Some((-2, Why::CardOver)));
+    }
+
+    /// Every cheaper tier of a ladder of four taken: two, and two more
+    /// three seconds later.
+    fn at_the_bottom() -> Tiers {
+        let mut t = settled(3, 4);
+        assert_eq!(
+            play(&mut t, look(1.3, LEAST), SETTLE_ECONOMY + 2),
+            vec![-2, -4]
+        );
+        t
     }
 
     #[test]
     fn a_cheaper_tier_is_given_back_once_the_detail_has_come_off_its_least_and_stayed() {
-        let mut t = Tiers::new(3, 2);
+        let mut t = settled(3, 2);
         assert_eq!(play(&mut t, look(1.1, LEAST), 1), vec![-1]);
         // The scene got lighter: the card at its share, the detail at half
         // as much again as its least. Not far enough for a tier not seen
@@ -1044,11 +1102,11 @@ mod tests {
         assert_eq!(play(&mut t, risen, UP_AFTER - 1), vec![]);
         assert_eq!(t.step(risen), Some((0, Why::DetailRose)));
         // Not while the card is over its share, however far the detail is.
-        let mut t = Tiers::new(3, 2);
+        let mut t = settled(3, 2);
         assert_eq!(play(&mut t, look(1.1, LEAST), 1), vec![-1]);
         assert_eq!(play(&mut t, look(1.04, MOST), 400), vec![]);
         // Tier by tier, each after its seconds.
-        let mut t = Tiers::new(3, 2);
+        let mut t = settled(3, 2);
         assert_eq!(play(&mut t, look(1.3, LEAST), 1), vec![-2]);
         assert_eq!(play(&mut t, look(0.9, 0.7), 200), vec![-1, 0]);
         // And from 0 up only with the detail at its most.
@@ -1061,24 +1119,21 @@ mod tests {
         // A light scene after a heavy one: the detail back at its most and
         // the card at half its share. Four tiers not seen yet are taken to
         // save 8% each: all four fit under nine tenths of the share.
-        let mut t = Tiers::new(3, 4);
-        assert_eq!(play(&mut t, look(1.3, LEAST), 1), vec![-4]);
+        let mut t = at_the_bottom();
         assert_eq!(
             play(&mut t, look(0.5, MOST), SETTLE_ECONOMY + UP_AFTER),
             vec![0]
         );
         // At 70% of its share: two of them (0.70 + 0.16), then the others
         // one at a time as the load they bring back is seen.
-        let mut t = Tiers::new(3, 4);
-        assert_eq!(play(&mut t, look(1.3, LEAST), 1), vec![-4]);
+        let mut t = at_the_bottom();
         assert_eq!(
             play(&mut t, look(0.7, MOST), SETTLE_ECONOMY + UP_AFTER),
             vec![-2]
         );
         // With the detail only as far off its least as the first asks for,
         // and the next seen to save more: the first alone.
-        let mut t = Tiers::new(3, 4);
-        assert_eq!(play(&mut t, look(1.3, LEAST), 1), vec![-4]);
+        let mut t = at_the_bottom();
         t.seen(-3, 0.2);
         assert_eq!(
             play(&mut t, look(0.5, 0.7), SETTLE_ECONOMY + UP_AFTER),
@@ -1086,9 +1141,31 @@ mod tests {
         );
     }
 
+    /// No tier goes up while the title's streamed memory is full: what a
+    /// better value asks to be streamed in has no room there.
+    #[test]
+    fn no_tier_goes_up_while_the_streamed_memory_is_full() {
+        let full = |load: f32, scale: f32| Look {
+            streaming_full: true,
+            ..look(load, scale)
+        };
+        let mut t = settled(3, 2);
+        assert_eq!(play(&mut t, full(0.5, MOST), 400), vec![]);
+        // Room while it is full is not room after it.
+        assert_eq!(play(&mut t, look(0.5, MOST), UP_AFTER - 1), vec![]);
+        assert_eq!(t.step(full(0.5, MOST)), None);
+        assert_eq!(play(&mut t, look(0.5, MOST), UP_AFTER - 1), vec![]);
+        assert_eq!(t.step(look(0.5, MOST)), Some((1, Why::Room)));
+        // A cheaper tier is not given back either, and is still taken.
+        let mut t = settled(3, 2);
+        assert_eq!(play(&mut t, full(1.1, LEAST), 1), vec![-1]);
+        assert_eq!(play(&mut t, full(0.9, MOST), 400), vec![]);
+        assert_eq!(play(&mut t, look(0.9, MOST), UP_AFTER), vec![0]);
+    }
+
     #[test]
     fn what_a_cheaper_tier_was_seen_to_save_is_how_far_the_detail_must_come_off_its_least() {
-        let mut t = Tiers::new(0, 2);
+        let mut t = settled(0, 2);
         assert_eq!(play(&mut t, look(1.1, LEAST), 1), vec![-1]);
         // It saved a fifth of the card's share: 0.4 * exp(1.2) = 1.33.
         t.seen(-1, 0.2);
@@ -1102,7 +1179,7 @@ mod tests {
         // One that saved next to nothing is given back as soon as the
         // detail is off its least by four tenths; one that saved more than
         // the detail has in it, with the detail at its most.
-        let mut t = Tiers::new(0, 2);
+        let mut t = settled(0, 2);
         assert_eq!(play(&mut t, look(1.1, LEAST), 1), vec![-1]);
         t.seen(-1, 0.01);
         assert!((t.release_at(-1, LEAST, MOST) - LEAST * 1.4).abs() < 1e-4);
@@ -1115,7 +1192,7 @@ mod tests {
 
     #[test]
     fn a_cheaper_tier_given_back_too_soon_waits_twice_as_long_and_for_more_detail() {
-        let mut t = Tiers::new(0, 2);
+        let mut t = settled(0, 2);
         assert_eq!(play(&mut t, look(1.1, LEAST), 1), vec![-1]);
         let risen = look(1.0, 0.7);
         assert_eq!(play(&mut t, risen, SETTLE_ECONOMY + UP_AFTER), vec![0]);
@@ -1147,8 +1224,10 @@ mod tests {
             least: 0.75,
             most: 0.75,
             stretched: false,
+            streaming_full: false,
         };
         let mut t = Tiers::new(2, 2);
+        assert_eq!(play(&mut t, fixed(1.0), ECONOMY_SETTLED), vec![]);
         assert_eq!(play(&mut t, fixed(1.1), 1), vec![-1]);
         assert_eq!(play(&mut t, fixed(0.9), SETTLE_ECONOMY + UP_AFTER), vec![0]);
         assert_eq!(
