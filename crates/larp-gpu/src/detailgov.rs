@@ -84,12 +84,18 @@ const STEP_MOST_LATE: f32 = 0.35;
 /// The title's streamed memory (`crate::pager`) is full where it refused
 /// this many hand-outs for its budget in a half second: the detail goes no
 /// higher, since a higher scale asks for models the pool has no room for.
-/// At [`STREAM_THRASH`] it comes down a step whatever the load. In the runs
-/// where the scale went over the settings' own the pool refused 20 to 115
-/// million hand-outs a minute and frames came late; in the runs that went
-/// well, a quarter of a million to a million.
-const STREAM_FULL: f32 = 5_000.0;
+/// At [`STREAM_THRASH`] for [`THRASH_STEPS`] steps in a row it comes down a
+/// step whatever the load (one step of it alone is a turn of the camera).
+/// In the runs where the scale went over the settings' own the pool
+/// refused 9 to 115 million hand-outs a minute (72 000 to 960 000 a half
+/// second) and frames came late; in the runs that went well, 230 000 to
+/// 1.2 million (1 900 to 9 800 a half second), the most of it in a minute
+/// in which the scale stood between 0.40 and 0.61: what is refused goes by
+/// the place as well as by the scale, so the line is drawn at twice the
+/// most of a run that went well.
+const STREAM_FULL: f32 = 20_000.0;
 const STREAM_THRASH: f32 = 50_000.0;
+const THRASH_STEPS: u32 = 2;
 /// Steps without a step up after a step down, and after one that late
 /// frames or the streamed memory asked for: in the third run the scale
 /// went from 0.45 to 1.40 and back to 0.67 within five seconds, again and
@@ -131,6 +137,24 @@ pub(crate) struct Governor {
     judged: Option<f32>,
     /// Steps left without a step up ([`HOLD_AFTER_DOWN`]).
     hold: u32,
+    /// Steps in a row at [`STREAM_THRASH`].
+    thrash: u32,
+    /// What the last step did other than the load asked ([`Kept`]).
+    kept: Kept,
+}
+
+/// What a step did other than the load asked, for the log's count.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Kept {
+    /// Nothing: the load alone moved the scale, or left it.
+    #[default]
+    No,
+    /// A way up not taken: the streamed memory was full.
+    Streaming,
+    /// A way up not taken: the wait after a step down.
+    Wait,
+    /// A step down for the streamed memory far over its budget.
+    Thrash,
 }
 
 /// A step's worth of the title's frames, as the pacing clock and the
@@ -198,7 +222,14 @@ impl Governor {
             warm_up: 0,
             judged: None,
             hold: 0,
+            thrash: 0,
+            kept: Kept::No,
         }
+    }
+
+    /// What the last step did other than the load asked.
+    pub(crate) fn kept(&self) -> Kept {
+        self.kept
     }
 
     /// The load the last step judged; `None` where it judged nothing (a
@@ -245,12 +276,14 @@ impl Governor {
     /// moves.
     pub(crate) fn step(&mut self, s: Sample) -> Option<f32> {
         self.judged = None;
+        self.kept = Kept::No;
         let world = !(s.draws < WORLD_DRAWS);
         if world && !self.world {
             self.warm_up = WARM_UP_STEPS;
         }
         self.world = world;
         if !world {
+            self.thrash = 0;
             return None;
         }
         if self.warm_up > 0 {
@@ -277,13 +310,29 @@ impl Governor {
         } else {
             0.0
         };
-        if refused >= STREAM_THRASH {
+        self.thrash = if refused >= STREAM_THRASH {
+            self.thrash.saturating_add(1)
+        } else {
+            0
+        };
+        let thrash = self.thrash >= THRASH_STEPS;
+        let up = step > 0.0;
+        if thrash {
             step = step.min(-STEP_MOST);
-        } else if refused >= STREAM_FULL || self.hold > 0 {
+            self.kept = Kept::Thrash;
+        } else if refused >= STREAM_FULL {
             step = step.min(0.0);
+            if up {
+                self.kept = Kept::Streaming;
+            }
+        } else if self.hold > 0 {
+            step = step.min(0.0);
+            if up {
+                self.kept = Kept::Wait;
+            }
         }
         if step < 0.0 {
-            self.hold = if load >= LATE_LOAD || refused >= STREAM_THRASH {
+            self.hold = if load >= LATE_LOAD || thrash {
                 HOLD_AFTER_LATE
             } else {
                 HOLD_AFTER_DOWN
@@ -371,6 +420,53 @@ struct State {
     /// The scale last said in the log, and the steps since.
     said: f32,
     quiet: u32,
+    /// What the steps judged since the log's last count met ([`Tally`]).
+    tally: Tally,
+}
+
+/// The judged steps since the log's last count: how many, what the
+/// streamed memory refused in them (in all and at most in one), how many
+/// were at [`STREAM_FULL`] and at [`STREAM_THRASH`], how many ways up were
+/// not taken for the streamed memory and for the wait after a step down,
+/// and how many steps down the streamed memory asked for.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Tally {
+    steps: u32,
+    refused: f64,
+    refused_most: f32,
+    full: u32,
+    thrash: u32,
+    kept_streaming: u32,
+    kept_wait: u32,
+    down_thrash: u32,
+}
+
+/// Judged steps to a count in the log: half a minute.
+const TALLY_STEPS: u32 = 60;
+
+impl Tally {
+    /// A judged step that the streamed memory refused `refused` hand-outs
+    /// in, and what it did other than the load asked. The count to say,
+    /// every [`TALLY_STEPS`] steps.
+    fn step(&mut self, refused: f32, kept: Kept) -> Option<Tally> {
+        let refused = if refused.is_finite() {
+            refused.max(0.0)
+        } else {
+            0.0
+        };
+        self.steps += 1;
+        self.refused += f64::from(refused);
+        self.refused_most = self.refused_most.max(refused);
+        self.full += u32::from(refused >= STREAM_FULL);
+        self.thrash += u32::from(refused >= STREAM_THRASH);
+        match kept {
+            Kept::No => {}
+            Kept::Streaming => self.kept_streaming += 1,
+            Kept::Wait => self.kept_wait += 1,
+            Kept::Thrash => self.down_thrash += 1,
+        }
+        (self.steps >= TALLY_STEPS).then(|| std::mem::take(self))
+    }
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -385,6 +481,16 @@ static STATE: Mutex<State> = Mutex::new(State {
     refused: 0,
     said: 0.0,
     quiet: 0,
+    tally: Tally {
+        steps: 0,
+        refused: 0.0,
+        refused_most: 0.0,
+        full: 0,
+        thrash: 0,
+        kept_streaming: 0,
+        kept_wait: 0,
+        down_thrash: 0,
+    },
 });
 
 /// The scale held, as f32 bits; 0 until the first is asked for.
@@ -497,6 +603,7 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
     if let Some(scale) = moved {
         SCALE.store(scale.to_bits(), Relaxed);
     }
+    let counted = governor.judged().map(|_| (sample.refused, governor.kept()));
     // The quality tiers go by the same half second (`LARP_QUALITY_ADAPTIVE`).
     let look = crate::qualitytiers::Look {
         load: governor.judged(),
@@ -529,14 +636,33 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
         state.said = scale;
         state.quiet = 0;
     }
+    // Every half minute of judged steps: what the streamed memory refused
+    // and what the detail did for it, so that a run says where the two
+    // lines ([`STREAM_FULL`], [`STREAM_THRASH`]) stand in it.
+    if let Some(t) = counted.and_then(|(refused, kept)| state.tally.step(refused, kept)) {
+        tracing::info!(
+            steps = t.steps,
+            refused = format_args!("{:.0}", t.refused),
+            most_in_a_step = format_args!("{:.0}", t.refused_most),
+            steps_full = t.full,
+            steps_far_over = t.thrash,
+            ups_not_taken_full = t.kept_streaming,
+            ups_not_taken_wait = t.kept_wait,
+            downs_far_over = t.down_thrash,
+            scale = format_args!("{scale:.2}"),
+            "world detail: the streamed memory's refusals in the last {} judged half seconds (full at {STREAM_FULL:.0} \
+             a half second: the detail goes no higher; far over at {STREAM_THRASH:.0}, twice in a row: it comes down)",
+            t.steps
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        CARD_SHARE, Governor, HOLD_AFTER_DOWN, HOLD_AFTER_LATE, LEAST, MOST, STEP_MOST,
-        STEP_MOST_LATE, STREAM_FULL, STREAM_THRASH, Sample, WARM_UP_STEPS, card_share_of,
-        card_time, range_of, up_of,
+        CARD_SHARE, Governor, HOLD_AFTER_DOWN, HOLD_AFTER_LATE, Kept, LEAST, MOST, STEP_MOST,
+        STEP_MOST_LATE, STREAM_FULL, STREAM_THRASH, Sample, TALLY_STEPS, Tally, WARM_UP_STEPS,
+        card_share_of, card_time, range_of, up_of,
     };
 
     /// A 30 frames a second cap.
@@ -682,13 +808,20 @@ mod tests {
         }
         assert!(Governor::streaming_full(full));
         assert!(!Governor::streaming_full(light));
-        // Far over: an eighth down a step, to the least.
+        assert_eq!(g.kept(), Kept::Streaming);
+        // Far over for one step alone (a turn of the camera): no higher,
+        // and no lower.
         let thrash = Sample {
             refused: STREAM_THRASH,
             ..light
         };
+        assert_eq!(g.step(thrash), None);
+        assert_eq!(g.step(full), None);
+        assert_eq!(g.step(thrash), None);
+        // Far over twice in a row: an eighth down a step, to the least.
         let first = g.step(thrash).expect("it comes down");
         assert!((first / 0.75 - (-STEP_MOST).exp()).abs() < 1e-4, "{first}");
+        assert_eq!(g.kept(), Kept::Thrash);
         for _ in 0..40 {
             let _ = g.step(thrash);
         }
@@ -699,10 +832,13 @@ mod tests {
             refused: STREAM_THRASH,
             ..at(CAP * CARD_SHARE)
         };
+        assert_eq!(g.step(at_share), None);
         assert!(g.step(at_share).is_some_and(|scale| scale < 0.75));
         // No refusals: up, once the wait after a way down is over. A count
         // that is no number is none.
-        for _ in 0..HOLD_AFTER_LATE {
+        assert_eq!(g.step(light), None);
+        assert_eq!(g.kept(), Kept::Wait);
+        for _ in 1..HOLD_AFTER_LATE {
             let _ = g.step(light);
         }
         let none = Sample {
@@ -710,6 +846,35 @@ mod tests {
             ..light
         };
         assert!(g.step(none).is_some_and(|scale| scale > g.least));
+        assert_eq!(g.kept(), Kept::No);
+    }
+
+    /// The log's count: every sixty judged steps, what the streamed memory
+    /// refused in them and what the detail did for it.
+    #[test]
+    fn the_refusals_are_counted_for_the_log_every_half_minute_of_judged_steps() {
+        let mut t = Tally::default();
+        for _ in 0..TALLY_STEPS - 3 {
+            assert_eq!(t.step(1_000.0, Kept::No), None);
+        }
+        assert_eq!(t.step(STREAM_FULL, Kept::Streaming), None);
+        assert_eq!(t.step(f32::NAN, Kept::Wait), None);
+        let said = t
+            .step(STREAM_THRASH * 2.0, Kept::Thrash)
+            .expect("the count");
+        assert_eq!(said.steps, TALLY_STEPS);
+        let all = f64::from(TALLY_STEPS - 3) * 1_000.0
+            + f64::from(STREAM_FULL)
+            + f64::from(STREAM_THRASH) * 2.0;
+        assert!((said.refused - all).abs() < 1.0, "{}", said.refused);
+        assert_eq!(said.refused_most, STREAM_THRASH * 2.0);
+        assert_eq!((said.full, said.thrash), (2, 1));
+        assert_eq!(
+            (said.kept_streaming, said.kept_wait, said.down_thrash),
+            (1, 1, 1)
+        );
+        // And the next count starts over.
+        assert_eq!(t, Tally::default());
     }
 
     /// After a step down the scale waits before it goes up again, longer
