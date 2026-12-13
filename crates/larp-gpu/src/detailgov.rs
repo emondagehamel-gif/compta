@@ -74,6 +74,13 @@ const DEAD_UNDER: f32 = 0.06;
 /// in the first run, so twice the difference comes to half of it a step.
 const GAIN: f32 = 2.0;
 const STEP_MOST: f32 = 0.125;
+/// Where the frames no longer fit the interval (the load at [`LATE_LOAD`]
+/// or over), the way down may take this much in a step instead (three
+/// tenths of the scale in a half second). In the second run a heavy scene
+/// met with the detail at its most, and an eighth a step took five seconds
+/// to bring it to its least, with frames late all the while; the player
+/// then asked that the cap's rate be kept before all else.
+const STEP_MOST_LATE: f32 = 0.35;
 /// The time a step judges, in milliseconds.
 const STEP_MS: f32 = 500.0;
 /// The range of the scale unless `LARP_DETAIL_ADAPTIVE_RANGE` gives one,
@@ -227,7 +234,12 @@ impl Governor {
         if over < DEAD_OVER && over > -DEAD_UNDER {
             return None;
         }
-        let step = (-GAIN * over).clamp(-STEP_MOST, STEP_MOST * self.up);
+        let down_most = if load >= LATE_LOAD {
+            STEP_MOST_LATE
+        } else {
+            STEP_MOST
+        };
+        let step = (-GAIN * over).clamp(-down_most, STEP_MOST * self.up);
         let scale = (self.scale * step.exp()).clamp(self.least, self.most);
         if scale == self.scale {
             return None;
@@ -452,8 +464,8 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
 #[cfg(test)]
 mod tests {
     use super::{
-        CARD_SHARE, Governor, LEAST, MOST, STEP_MOST, Sample, WARM_UP_STEPS, card_share_of,
-        card_time, range_of, up_of,
+        CARD_SHARE, Governor, LEAST, MOST, STEP_MOST, STEP_MOST_LATE, Sample, WARM_UP_STEPS,
+        card_share_of, card_time, range_of, up_of,
     };
 
     /// A 30 frames a second cap.
@@ -533,7 +545,9 @@ mod tests {
     #[test]
     fn it_goes_up_as_quickly_as_it_goes_down() {
         let mut g = governor();
-        let down = play(&mut g, scene(9_000.0), 60);
+        // 5750 draws: 32.1 ms on the card, 7% over its share, and no frame
+        // late.
+        let down = play(&mut g, scene(5_750.0), 60);
         // An eighth off in a half second, as a logarithm.
         assert!((down[0] - (-STEP_MOST).exp()).abs() < 1e-4, "{down:?}");
         let low = g.scale();
@@ -543,6 +557,22 @@ mod tests {
         assert!(up.windows(2).all(|w| w[1] > w[0]), "{up:?}");
         assert!(up.len() <= 8, "{up:?}");
         assert_eq!(g.scale(), MOST);
+    }
+
+    /// Where frames are late the way down is not held to an eighth: a
+    /// scene of 12000 draws met with the detail at one and a half times
+    /// the title's own is at the least in two seconds, not in five.
+    #[test]
+    fn frames_that_are_late_bring_the_detail_down_by_three_tenths_a_step() {
+        let mut g = Governor::new(1.5, (LEAST, 1.5), CARD_SHARE, 1.0);
+        let down = play(&mut g, scene(12_000.0), 60);
+        assert!(
+            (down[0] / 1.5 - (-STEP_MOST_LATE).exp()).abs() < 1e-4,
+            "{down:?}"
+        );
+        assert!(down.windows(2).all(|w| w[1] < w[0]), "{down:?}");
+        assert!(down.len() <= 4, "{down:?}");
+        assert_eq!(g.scale(), LEAST);
     }
 
     #[test]

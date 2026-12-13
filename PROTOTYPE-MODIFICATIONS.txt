@@ -21,6 +21,12 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
       while the world streamed in and took 85 s to come back. Now the rate is set from
       the title's own frame time and the card's busy share, goes back up within
       seconds, and menus, loads and the first seconds after them are not judged.
+      KNOWN FAULTS, not fixed (third run, 2026-12-12 23:31): once stretched it held
+      the rate at 24 to 28 for most of the run: in menus too (it does not judge them,
+      so the stretched interval stays), and for a third of the time in the world
+      while the card's time was under the cap's interval (it goes back only with the
+      card under 88% of it). The player wants the cap's rate before even pacing: it
+      is left OFF in his test copy, and the quality tiers are what keeps the rate.
 
   LARP_DETAIL_ADAPTIVE=1   (optional: LARP_DETAIL_ADAPTIVE_CARD=90, the card's share in
                             percent; LARP_DETAIL_ADAPTIVE_RANGE=0.4-1, least-most;
@@ -38,8 +44,9 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
       and crates/larp-hle/src/settings.rs.
 
   LARP_QUALITY_ADAPTIVE=1   (with LARP_DETAIL_ADAPTIVE=1; optional:
-                             LARP_QUALITY_ADAPTIVE_TIERS, the tiers as
-                             key=value,key=value;key=value..., and
+                             LARP_QUALITY_ADAPTIVE_TIERS, the tiers over the
+                             settings' values as key=value,key=value;key=value...,
+                             LARP_QUALITY_ADAPTIVE_ECONOMY, those under them, and
                              LARP_QUALITY_ADAPTIVE_MOST, the highest tier taken)
       Quality tiers above the world's detail (added 2026-12-12, fifth build; asked for
       after the fourth: that the rest of the picture's quality goes up too where the
@@ -50,6 +57,12 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
       lists as untested, so every change says in play.log what it did (the card's
       time for a frame before and after, the longest frame around it). The settings
       file is not changed. Unit-tested; NOT yet run in the game.
+      Sixth build (after a run of the fifth in which no tier was taken, the steady
+      interval held the rate at 24 to 28 for most of it, and the card took 36 to 42 ms
+      a frame with the detail at its least): tiers under the settings' own values too
+      (LARP_QUALITY_ADAPTIVE_ECONOMY), taken where the detail is at its least and the
+      card still over its share, so that the cap's rate is kept; and the detail comes
+      down by up to three tenths a half second where frames are late.
       New files crates/larp-gpu/src/qualitytiers.rs and
       crates/larp-hle/src/settings/tiers.rs; changes in detailgov.rs and
       crates/larp-hle/src/settings.rs.

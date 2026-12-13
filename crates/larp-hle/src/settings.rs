@@ -28,7 +28,7 @@ mod tiers;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicUsize, Ordering};
 
 use larp_game::hooks::SettingsManager;
 use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, Setting, Target, When, size, size_of};
@@ -194,8 +194,8 @@ static LOD_SAID: AtomicU8 = AtomicU8::new(0);
 /// where both are.
 static LADDER: Mutex<Option<tiers::Ladder>> = Mutex::new(None);
 /// The quality tier whose values the title was last given ([`tier_once`]):
-/// 0 for the settings' own.
-static TIER_GIVEN: AtomicU32 = AtomicU32::new(0);
+/// 0 for the settings' own, under 0 for the cheaper ones.
+static TIER_GIVEN: AtomicI32 = AtomicI32::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// [`load`] found no settings file and wrote one: the first start of a new
@@ -878,21 +878,29 @@ pub fn load(path: PathBuf) {
 }
 
 /// The quality tiers' ladder, read once at the start
-/// (`LARP_QUALITY_ADAPTIVE`; prototype): `LARP_QUALITY_ADAPTIVE_TIERS`'s,
-/// or [`tiers::DEFAULT`], kept where `larp_gpu::qualitytiers` takes it (the
-/// world's detail is held to the card's load and the ladder has a tier).
+/// (`LARP_QUALITY_ADAPTIVE`; prototype): the tiers over the settings' own
+/// values are `LARP_QUALITY_ADAPTIVE_TIERS`'s or [`tiers::DEFAULT`], those
+/// under them `LARP_QUALITY_ADAPTIVE_ECONOMY`'s or [`tiers::ECONOMY`]; kept
+/// where `larp_gpu::qualitytiers` takes it (the world's detail is held to
+/// the card's load and the ladder has a tier).
 fn tiers_read() {
     if !larp_gpu::qualitytiers::asked() {
         return;
     }
-    let text = std::env::var("LARP_QUALITY_ADAPTIVE_TIERS")
-        .ok()
-        .filter(|text| !text.trim().is_empty());
-    let (ladder, skipped) = tiers::Ladder::parse(text.as_deref().unwrap_or(tiers::DEFAULT), LOD_KEY);
+    let text = |name: &str| std::env::var(name).ok().filter(|text| !text.trim().is_empty());
+    let (up, down) = (text("LARP_QUALITY_ADAPTIVE_TIERS"), text("LARP_QUALITY_ADAPTIVE_ECONOMY"));
+    let (ladder, skipped) = tiers::Ladder::parse(
+        up.as_deref().unwrap_or(tiers::DEFAULT),
+        down.as_deref().unwrap_or(tiers::ECONOMY),
+        LOD_KEY,
+    );
     for why in &skipped {
-        tracing::warn!("settings: quality tiers (LARP_QUALITY_ADAPTIVE_TIERS): {why}");
+        tracing::warn!(
+            "settings: quality tiers (LARP_QUALITY_ADAPTIVE_TIERS, LARP_QUALITY_ADAPTIVE_ECONOMY): {why}"
+        );
     }
-    if !larp_gpu::qualitytiers::ladder(ladder.count()) {
+    let (up, down) = ladder.count();
+    if !larp_gpu::qualitytiers::ladder(up, down) {
         return;
     }
     println!(
@@ -1272,7 +1280,7 @@ pub unsafe fn applying(block: *mut u8) {
     // makes current ([`tier_once`]): over the options' own values, which
     // the loop above has just put in.
     let tier = TIER_GIVEN.load(Ordering::Relaxed);
-    if tier > 0
+    if tier != 0
         && let Some(ladder) = ladder.as_ref()
     {
         for (def, value) in ladder.values(tier) {
@@ -1374,7 +1382,7 @@ pub unsafe fn asking(manager: usize) {
 ///
 /// # Safety
 /// As [`asking`].
-unsafe fn tier_once(manager: usize, want: Option<u32>) {
+unsafe fn tier_once(manager: usize, want: Option<i32>) {
     let Some(want) = want else { return };
     if want == TIER_GIVEN.load(Ordering::Relaxed) || menu_open() || QUEUED.load(Ordering::Acquire) {
         return;
@@ -1888,8 +1896,12 @@ mod tests {
         // title's own values are 0.8 and medium (1).
         install(vec![opt("grass_lod", Some("0.75")), opt("lighting_quality", None)], Some(m));
         QUEUED.store(false, Ordering::Release);
-        let (ladder, skipped) = super::tiers::Ladder::parse("grass_lod=1;lighting_quality=high", LOD_KEY);
-        assert_eq!((ladder.count(), skipped.len()), (2, 0));
+        let (ladder, skipped) = super::tiers::Ladder::parse(
+            "grass_lod=1;lighting_quality=high",
+            "lighting_quality=low;grass_lod=0.25",
+            LOD_KEY,
+        );
+        assert_eq!((ladder.count(), skipped.len()), ((2, 2), 0));
         *super::LADDER.lock().unwrap() = Some(ladder);
         // SAFETY: our manager's current block.
         unsafe {
@@ -1923,7 +1935,7 @@ mod tests {
         let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
         let titles_lighting = || state().as_ref().unwrap().opts[1].title;
         // SAFETY (every `tier_once` below): our manager, laid out as `m` says.
-        let tier = |want: Option<u32>| unsafe { super::tier_once(at, want) };
+        let tier = |want: Option<i32>| unsafe { super::tier_once(at, want) };
 
         // Before the title's first apply nothing is given.
         tier(Some(1));
@@ -1977,6 +1989,27 @@ mod tests {
         assert!(near(apply(true), (0.75, 1.0)));
         assert_eq!(titles_lighting(), Some(1.0));
         assert_eq!(super::TIER_GIVEN.load(Ordering::Relaxed), 0);
+        // A cheaper tier: the lighting low (0), the grass still the file's.
+        tier(Some(-1));
+        assert_eq!(sets(), 4);
+        assert!(near(last(), (0.75, 0.0)), "{:?}", last());
+        assert!(near(apply(true), (0.75, 0.0)));
+        // Two at once: the grass at a quarter, under the file's 0.75.
+        tier(Some(-2));
+        assert_eq!(sets(), 5);
+        assert!(near(last(), (0.25, 0.0)), "{:?}", last());
+        assert!(near(apply(true), (0.25, 0.0)));
+        assert_eq!(titles_lighting(), Some(1.0));
+        assert_eq!(super::TIER_GIVEN.load(Ordering::Relaxed), -2);
+        // Straight from a cheaper tier to one over the settings' own: each
+        // option has the new side's value or the settings' own.
+        tier(Some(1));
+        assert_eq!(sets(), 6);
+        assert!(near(last(), (1.0, 1.0)), "{:?}", last());
+        assert!(near(apply(true), (1.0, 1.0)));
+        tier(Some(0));
+        assert!(near(last(), (0.75, 1.0)), "{:?}", last());
+        assert!(near(apply(true), (0.75, 1.0)));
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
