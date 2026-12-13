@@ -103,6 +103,10 @@ pub(crate) struct Governor {
     /// judged.
     world: bool,
     warm_up: u32,
+    /// The load the last step judged: what it took most of, the card's time
+    /// or the title's own, over its share of the interval; `None` where it
+    /// judged nothing ([`crate::qualitytiers`] goes by it).
+    judged: Option<f32>,
 }
 
 /// A step's worth of the title's frames, as the pacing clock and the
@@ -163,7 +167,15 @@ impl Governor {
             up,
             world: true,
             warm_up: 0,
+            judged: None,
         }
+    }
+
+    /// The load the last step judged; `None` where it judged nothing (a
+    /// menu, a load, the world's first seconds, the card's time not
+    /// counted).
+    pub(crate) fn judged(&self) -> Option<f32> {
+        self.judged
     }
 
     /// The scale held now.
@@ -196,6 +208,7 @@ impl Governor {
     /// A step went by. Returns the scale to hold from now on, when it
     /// moves.
     pub(crate) fn step(&mut self, s: Sample) -> Option<f32> {
+        self.judged = None;
         let world = !(s.draws < WORLD_DRAWS);
         if world && !self.world {
             self.warm_up = WARM_UP_STEPS;
@@ -208,7 +221,9 @@ impl Governor {
             self.warm_up -= 1;
             return None;
         }
-        let over = self.load(s)?.max(f32::MIN_POSITIVE).ln();
+        let load = self.load(s)?;
+        self.judged = Some(load);
+        let over = load.max(f32::MIN_POSITIVE).ln();
         if over < DEAD_OVER && over > -DEAD_UNDER {
             return None;
         }
@@ -223,7 +238,7 @@ impl Governor {
 }
 
 /// `LARP_DETAIL_ADAPTIVE`, read once.
-fn on() -> bool {
+pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| larp_core::switch::on("LARP_DETAIL_ADAPTIVE"))
 }
@@ -273,6 +288,10 @@ struct State {
     own_ms: f32,
     frames: u32,
     late: u32,
+    /// The longest time between two waits since the last step, a pause of
+    /// another kind included ([`crate::qualitytiers`] says it beside a
+    /// change of tier).
+    longest_ms: f32,
     /// The scale last said in the log, and the steps since.
     said: f32,
     quiet: u32,
@@ -286,6 +305,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     own_ms: 0.0,
     frames: 0,
     late: 0,
+    longest_ms: 0.0,
     said: 0.0,
     quiet: 0,
 });
@@ -356,6 +376,9 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
         .replace(now)
         .map(|last| now.duration_since(last).as_secs_f32() * 1000.0);
     let counted = period_ms.is_some_and(|ms| ms > 0.0 && ms <= LONGEST_COUNTED_MS);
+    if let Some(ms) = period_ms.filter(|ms| ms.is_finite()) {
+        state.longest_ms = state.longest_ms.max(ms);
+    }
     let Some((since, idle_then, drawn_then)) = state.since.filter(|_| counted) else {
         // The first wait, or one after a pause of another kind: the step
         // starts here.
@@ -393,6 +416,17 @@ pub(crate) fn flip_wait(slack: Duration, late: bool, cap: Duration, stretched: b
     if let Some(scale) = moved {
         SCALE.store(scale.to_bits(), Relaxed);
     }
+    // The quality tiers go by the same half second (`LARP_QUALITY_ADAPTIVE`).
+    let look = crate::qualitytiers::Look {
+        load: governor.judged(),
+        scale,
+        least: governor.least,
+        most: governor.most,
+        stretched,
+    };
+    let share_ms = interval_ms * governor.card_share;
+    let longest_ms = std::mem::take(&mut state.longest_ms);
+    crate::qualitytiers::step(look, card_ms, share_ms, draws, longest_ms);
     // Said when it has moved by a twentieth since the last line, and no
     // more often than every two and a half seconds.
     state.quiet += 1;

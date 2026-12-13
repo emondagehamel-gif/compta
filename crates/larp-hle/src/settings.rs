@@ -24,6 +24,7 @@ mod look;
 mod menu;
 pub mod recommend;
 mod share;
+mod tiers;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -188,6 +189,13 @@ static LOD_WANT: AtomicU32 = AtomicU32::new(0);
 static LOD_SCALE_AT: AtomicUsize = AtomicUsize::new(0);
 /// Corrections said so far, to the log's sixteen lines a run.
 static LOD_SAID: AtomicU8 = AtomicU8::new(0);
+/// The quality tiers' ladder where they are on (`LARP_QUALITY_ADAPTIVE`;
+/// prototype): read at [`load`] ([`tiers_read`]). Locked after [`STATE`]
+/// where both are.
+static LADDER: Mutex<Option<tiers::Ladder>> = Mutex::new(None);
+/// The quality tier whose values the title was last given ([`tier_once`]):
+/// 0 for the settings' own.
+static TIER_GIVEN: AtomicU32 = AtomicU32::new(0);
 /// Whether the F10 settings menu overlay is currently open (lock-free read).
 static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 /// [`load`] found no settings file and wrote one: the first start of a new
@@ -850,6 +858,7 @@ pub fn load(path: PathBuf) {
         };
         println!("resolution     the title's output size this run: {given}");
     }
+    tiers_read();
     *state() = Some(State {
         path,
         file,
@@ -866,6 +875,31 @@ pub fn load(path: PathBuf) {
             crate::modules::gameinput::mouse::handle_window_message,
         ));
     }
+}
+
+/// The quality tiers' ladder, read once at the start
+/// (`LARP_QUALITY_ADAPTIVE`; prototype): `LARP_QUALITY_ADAPTIVE_TIERS`'s,
+/// or [`tiers::DEFAULT`], kept where `larp_gpu::qualitytiers` takes it (the
+/// world's detail is held to the card's load and the ladder has a tier).
+fn tiers_read() {
+    if !larp_gpu::qualitytiers::asked() {
+        return;
+    }
+    let text = std::env::var("LARP_QUALITY_ADAPTIVE_TIERS")
+        .ok()
+        .filter(|text| !text.trim().is_empty());
+    let (ladder, skipped) = tiers::Ladder::parse(text.as_deref().unwrap_or(tiers::DEFAULT), LOD_KEY);
+    for why in &skipped {
+        tracing::warn!("settings: quality tiers (LARP_QUALITY_ADAPTIVE_TIERS): {why}");
+    }
+    if !larp_gpu::qualitytiers::ladder(ladder.count()) {
+        return;
+    }
+    println!(
+        "settings       quality tiers (LARP_QUALITY_ADAPTIVE), over the settings' own values: {}",
+        ladder.text()
+    );
+    *LADDER.lock().unwrap_or_else(|e| e.into_inner()) = Some(ladder);
 }
 
 /// Alt+Enter switched the window, on the window's thread (`larp_gpu::on_alt_enter`).
@@ -1193,6 +1227,8 @@ pub unsafe fn applying(block: *mut u8) {
     s.applied = true;
     let mut ours = Vec::new();
     let mut own = Vec::new();
+    let ladder = LADDER.lock().unwrap_or_else(|e| e.into_inner());
+    let governed = |key: &str| ladder.as_ref().is_some_and(|l| l.governs(key));
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
             lod_want(o.written());
@@ -1205,6 +1241,10 @@ pub unsafe fn applying(block: *mut u8) {
             own.push((o.def.key, o.number(was)));
         }
         match o.written() {
+            // A block the title commits while a quality tier stands carries
+            // the tier's value, not the title's own ([`tier_once`]): what
+            // the title had at its first apply stays the option's.
+            None if !first && governed(o.def.key) => {}
             None => o.title = Some(was),
             Some(v) => {
                 if first {
@@ -1228,6 +1268,21 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    // The quality tier the title was last given stays in every block it
+    // makes current ([`tier_once`]): over the options' own values, which
+    // the loop above has just put in.
+    let tier = TIER_GIVEN.load(Ordering::Relaxed);
+    if tier > 0
+        && let Some(ladder) = ladder.as_ref()
+    {
+        for (def, value) in ladder.values(tier) {
+            if let Some(v) = value {
+                // SAFETY: the caller's block, writable.
+                unsafe { put(block, def.target, v) };
+            }
+        }
+    }
+    drop(ladder);
     // The cap now in the block, ours or the title's: the frame clock's.
     for o in s.opts.iter().filter(|o| o.def.key == "frame_rate") {
         // SAFETY: the caller's block.
@@ -1299,6 +1354,99 @@ pub unsafe fn asking(manager: usize) {
     // SAFETY: the caller's.
     unsafe { hand_over(manager) };
     lod_scale_once();
+    // SAFETY: the caller's.
+    unsafe { tier_once(manager, larp_gpu::qualitytiers::tier()) };
+}
+
+/// One look at the quality tier the card's load asks for
+/// (`larp_gpu::qualitytiers`, `LARP_QUALITY_ADAPTIVE`; prototype), `want`:
+/// where it is not the tier the title was last given, a copy of the
+/// manager's current block with the tier's values goes to the manager's
+/// set, the way a change in the menu goes ([`hand_over`]). Every option the
+/// ladder names gets the tier's value, or what the settings ask for (the
+/// title's own, where they ask for nothing) where the tier gives it none;
+/// [`applying`] keeps them in the block the update then commits.
+///
+/// Not before the title's first apply (its own values are not known yet),
+/// not while the menu is open or a change of the player's waits (theirs
+/// first), and not while the manager holds a pending or a restart-pending
+/// block of its own (then at a later frame). `None`: the tiers are off.
+///
+/// # Safety
+/// As [`asking`].
+unsafe fn tier_once(manager: usize, want: Option<u32>) {
+    let Some(want) = want else { return };
+    if want == TIER_GIVEN.load(Ordering::Relaxed) || menu_open() || QUEUED.load(Ordering::Acquire) {
+        return;
+    }
+    let guard = state();
+    let Some(s) = guard.as_ref() else { return };
+    let Some(m) = s.manager else { return };
+    if !s.applied {
+        return;
+    }
+    // SAFETY: the manager's flag bytes (the caller; offsets of the table).
+    let busy = unsafe {
+        ((manager + m.pending_flag_at) as *const u8).read() != 0
+            || ((manager + m.restart_flag_at) as *const u8).read() != 0
+    };
+    if busy {
+        return;
+    }
+    let ladder = LADDER.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(values) = ladder.as_ref().map(|l| l.values(want)) else {
+        return;
+    };
+    drop(ladder);
+    // Aligned as the title's own blocks; a copy the title only reads.
+    let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+    let block = copy.as_mut_ptr().cast::<u8>();
+    // SAFETY: the manager's current block, BLOCK_SIZE bytes; written only
+    // on this thread (by the apply).
+    unsafe {
+        std::ptr::copy_nonoverlapping((manager + m.current_at) as *const u8, block, BLOCK_SIZE)
+    };
+    let mut given = Vec::new();
+    for (def, value) in values {
+        let own = s
+            .opts
+            .iter()
+            .find(|o| o.def.key == def.key)
+            .and_then(|o| o.written().or(o.title));
+        let Some(v) = value.or(own) else {
+            continue;
+        };
+        // SAFETY: our copy, BLOCK_SIZE bytes.
+        unsafe { put(block, def.target, v) };
+        given.push(format!("{}={}", def.key, tiers::number(def, v)));
+    }
+    let from = TIER_GIVEN.swap(want, Ordering::Relaxed);
+    drop(guard);
+    if given.is_empty() {
+        return;
+    }
+    // SAFETY: the manager's vtable and its set slot (the table); the set
+    // reads the copy (frame_settings_copy into its pending block) and does
+    // not keep it.
+    let changed = unsafe {
+        let vtable = *(manager as *const usize);
+        let set: extern "system" fn(usize, usize) -> u8 =
+            std::mem::transmute(*((vtable + m.set_slot) as *const usize));
+        set(manager, block as usize)
+    };
+    // Said with the log's time (the tiers' own lines have it): what each
+    // tier did is read from the lines around this one.
+    tracing::info!(
+        "settings: quality tier {from} -> {want} given to the title's settings manager ({}): {}{}",
+        thread(),
+        given.join(", "),
+        if changed & 1 != 0 {
+            ""
+        } else {
+            "; it took no change"
+        }
+    );
+    drop(copy);
 }
 
 /// [`asking`]'s hand-over of a waiting change to the manager's set.
@@ -1669,6 +1817,166 @@ mod tests {
         scale.store(0.25f32.to_bits(), Ordering::Relaxed);
         frame();
         assert_eq!(held(), 0.25);
+    }
+
+    /// The blocks the fake manager's set of the quality tiers was given
+    /// ([`tier_set`]), in order.
+    static TIER_BLOCKS: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+
+    /// The title's set as it answers a block that differs from its current
+    /// one: taken (an apply follows).
+    extern "system" fn tier_set(_manager: usize, block: usize) -> u8 {
+        // SAFETY: the copy `tier_once` gives, BLOCK_SIZE bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(block as *const u8, BLOCK_SIZE) }.to_vec();
+        TIER_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).push(bytes);
+        1
+    }
+
+    /// The quality tiers' globals put back however a test ends.
+    struct TierGlobals;
+
+    impl Drop for TierGlobals {
+        fn drop(&mut self) {
+            *super::LADDER.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            super::TIER_GIVEN.store(0, Ordering::Relaxed);
+            super::set_menu_open(false);
+            TIER_BLOCKS.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+    }
+
+    /// A quality tier (`LARP_QUALITY_ADAPTIVE`) goes to the title's set
+    /// once, as a copy of its current block with the tier's values, and
+    /// stays in every block the title then makes current: over the file's
+    /// value of an option, and without being taken for the title's own
+    /// value of one the file leaves alone. Tier 0 gives both back. Nothing
+    /// is given before the title's first apply, while the tiers are off,
+    /// while the manager is busy, the menu open or a change of the player's
+    /// waiting.
+    #[test]
+    fn a_quality_tier_is_given_to_the_titles_set_once_and_kept_at_every_apply() {
+        use larp_game::hooks::{Function, SettingsManager};
+        let _globals = test_globals();
+        let _saved = LodGlobals::save();
+        let _tiers = TierGlobals;
+        const NONE: Function = Function { rva: 0, entry: &[], rip_relative: &[] };
+        let m: &'static SettingsManager = Box::leak(Box::new(SettingsManager {
+            apply: NONE,
+            update: NONE,
+            needs_update: NONE,
+            current_at: 16,
+            pending_flag_at: 8,
+            restart_flag_at: 9,
+            set_slot: 0,
+        }));
+        type Set = extern "system" fn(usize, usize) -> u8;
+        let vtable: &'static [usize; 1] = Box::leak(Box::new([tier_set as Set as usize]));
+        let at = Box::leak(vec![0u128; 1 + BLOCK_SIZE.div_ceil(16)].into_boxed_slice()).as_mut_ptr()
+            as usize;
+        // SAFETY: the first word of our manager, aligned (u128s).
+        unsafe { (at as *mut usize).write(vtable.as_ptr() as usize) };
+        // SAFETY: the pending flag's byte of our manager.
+        let busy = |on: bool| unsafe { ((at + 8) as *mut u8).write(u8::from(on)) };
+        let current = (at + 16) as *mut u8;
+        let setting = |key: &str| SETTINGS.iter().find(|s| s.key == key).expect("an option");
+        let opt = |key: &str, text: Option<&str>| {
+            let def = setting(key);
+            let pick = text.map(|t| def.choices.iter().position(|c| c.text == t).expect("a choice"));
+            Opt { def, wanted: pick, running: pick, queued: None, title: None, env: None }
+        };
+        let (grass, lighting) = (setting("grass_lod").target, setting("lighting_quality").target);
+        // The file asks for grass at 0.75 and leaves the lighting alone; the
+        // title's own values are 0.8 and medium (1).
+        install(vec![opt("grass_lod", Some("0.75")), opt("lighting_quality", None)], Some(m));
+        QUEUED.store(false, Ordering::Release);
+        let (ladder, skipped) = super::tiers::Ladder::parse("grass_lod=1;lighting_quality=high", LOD_KEY);
+        assert_eq!((ladder.count(), skipped.len()), (2, 0));
+        *super::LADDER.lock().unwrap() = Some(ladder);
+        // SAFETY: our manager's current block.
+        unsafe {
+            put(current, grass, 0.8);
+            put(current, lighting, 1.0);
+        }
+        let sets = || TIER_BLOCKS.lock().unwrap().len();
+        // The last block given to the set: its grass and its lighting.
+        let last = || {
+            let blocks = TIER_BLOCKS.lock().unwrap();
+            let block = blocks.last().expect("a set").as_ptr();
+            // SAFETY: a copy of a block, BLOCK_SIZE bytes.
+            unsafe { (get(block, grass).unwrap(), get(block, lighting).unwrap()) }
+        };
+        // The title's apply of what its set was last given (or of its
+        // current block, at the start): what is current after it.
+        let apply = |from_set: bool| {
+            let mut copy = vec![0u128; BLOCK_SIZE.div_ceil(16)];
+            let block = copy.as_mut_ptr().cast::<u8>();
+            // SAFETY: blocks of BLOCK_SIZE bytes, ours, on this thread only.
+            unsafe {
+                match TIER_BLOCKS.lock().unwrap().last().filter(|_| from_set) {
+                    Some(given) => std::ptr::copy_nonoverlapping(given.as_ptr(), block, BLOCK_SIZE),
+                    None => std::ptr::copy_nonoverlapping(current.cast_const(), block, BLOCK_SIZE),
+                }
+                applying(block);
+                std::ptr::copy_nonoverlapping(block.cast_const(), current, BLOCK_SIZE);
+                (get(current.cast_const(), grass).unwrap(), get(current.cast_const(), lighting).unwrap())
+            }
+        };
+        let near = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs() < 1e-6 && (a.1 - b.1).abs() < 1e-6;
+        let titles_lighting = || state().as_ref().unwrap().opts[1].title;
+        // SAFETY (every `tier_once` below): our manager, laid out as `m` says.
+        let tier = |want: Option<u32>| unsafe { super::tier_once(at, want) };
+
+        // Before the title's first apply nothing is given.
+        tier(Some(1));
+        assert_eq!(sets(), 0);
+        assert_eq!(super::TIER_GIVEN.load(Ordering::Relaxed), 0);
+        // The first apply: the file's grass in, the title's lighting read.
+        assert!(near(apply(false), (0.75, 1.0)));
+        assert_eq!(titles_lighting(), Some(1.0));
+        // The tiers off, and the tier the title already has: nothing.
+        tier(None);
+        tier(Some(0));
+        assert_eq!(sets(), 0);
+        // Tier 1: grass at 1, the lighting as the title has it.
+        tier(Some(1));
+        assert_eq!(sets(), 1);
+        assert!(near(last(), (1.0, 1.0)), "{:?}", last());
+        assert_eq!(super::TIER_GIVEN.load(Ordering::Relaxed), 1);
+        // Once: the same tier again is nothing.
+        tier(Some(1));
+        assert_eq!(sets(), 1);
+        // The update commits it through the apply: the tier's grass stays,
+        // over the file's 0.75.
+        assert!(near(apply(true), (1.0, 1.0)));
+        // Tier 2 waits while the manager is busy, the menu is open or a
+        // change of the player's waits.
+        busy(true);
+        tier(Some(2));
+        busy(false);
+        super::set_menu_open(true);
+        tier(Some(2));
+        super::set_menu_open(false);
+        QUEUED.store(true, Ordering::Release);
+        tier(Some(2));
+        QUEUED.store(false, Ordering::Release);
+        assert_eq!(sets(), 1);
+        assert_eq!(super::TIER_GIVEN.load(Ordering::Relaxed), 1);
+        // Then given: the lighting high (2), the grass kept.
+        tier(Some(2));
+        assert_eq!(sets(), 2);
+        assert!(near(last(), (1.0, 2.0)), "{:?}", last());
+        assert!(near(apply(true), (1.0, 2.0)));
+        // The block the title committed held the tier's lighting: it is not
+        // taken for the title's own.
+        assert_eq!(titles_lighting(), Some(1.0));
+        // An apply of the title's own while the tier stands keeps the tier.
+        assert!(near(apply(false), (1.0, 2.0)));
+        // Back to the settings' own: the file's grass, the title's lighting.
+        tier(Some(0));
+        assert_eq!(sets(), 3);
+        assert!(near(last(), (0.75, 1.0)), "{:?}", last());
+        assert!(near(apply(true), (0.75, 1.0)));
+        assert_eq!(titles_lighting(), Some(1.0));
+        assert_eq!(super::TIER_GIVEN.load(Ordering::Relaxed), 0);
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:

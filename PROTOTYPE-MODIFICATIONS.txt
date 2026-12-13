@@ -37,6 +37,23 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
       New file crates/larp-gpu/src/detailgov.rs; small changes in frame.rs, host.rs
       and crates/larp-hle/src/settings.rs.
 
+  LARP_QUALITY_ADAPTIVE=1   (with LARP_DETAIL_ADAPTIVE=1; optional:
+                             LARP_QUALITY_ADAPTIVE_TIERS, the tiers as
+                             key=value,key=value;key=value..., and
+                             LARP_QUALITY_ADAPTIVE_MOST, the highest tier taken)
+      Quality tiers above the world's detail (added 2026-12-12, fifth build; asked for
+      after the fourth: that the rest of the picture's quality goes up too where the
+      game is light). Where the detail rests at the most of its range with room on the
+      card, options of the title's settings that take effect while it runs are given
+      a better value, a tier at a time, the way a change in the F10 menu goes; they
+      are given back as the scene gets heavy. The default tiers are options the menu
+      lists as untested, so every change says in play.log what it did (the card's
+      time for a frame before and after, the longest frame around it). The settings
+      file is not changed. Unit-tested; NOT yet run in the game.
+      New files crates/larp-gpu/src/qualitytiers.rs and
+      crates/larp-hle/src/settings/tiers.rs; changes in detailgov.rs and
+      crates/larp-hle/src/settings.rs.
+
   LARP_UPSCALER_ADAPTIVE=1   (optional floor: LARP_UPSCALER_ADAPTIVE_FLOOR=balanced|
                               performance|ultra-performance, default performance)
       Adaptive render scale under DLSS/FSR. The mode set in F10 is the most; one mode
@@ -56,5 +73,8 @@ Build (Windows 10/11 x64; see README.md "Building from Source"):
   needs rustup (https://rustup.rs), Visual Studio 2022 C++ Build Tools, Windows SDK
       cargo test -p larp-gpu --lib adaptive
       cargo test -p larp-gpu --lib steadycap
+      cargo test -p larp-gpu --lib detailgov
+      cargo test -p larp-gpu --lib qualitytiers
+      cargo test -p larp-hle --lib tier
       cargo build --release -p larp
   then copy target\release\larp.exe over bin\larp.exe in a COPY of your Larp folder.
