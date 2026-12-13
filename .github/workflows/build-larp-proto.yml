@@ -1,0 +1,68 @@
+# Temporary: builds the patched LarpCity prototype (unofficial, GPL-3.0) on a Windows runner
+# and publishes larp.exe to the branch `larp-proto-out` of this repository.
+name: Build larp prototype (temporary)
+on:
+  push:
+    branches: [larp-proto-build]
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 1
+      RUSTUP_TOOLCHAIN: stable
+      # First line of play.log: the v1.3.1 commit, marked as this modified prototype.
+      # LARP_BUILD is left unset, so the program calls itself "dev" (not a release).
+      LARP_COMMIT: 01a5913403c7-proto-claude
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustc --version && cargo --version
+      - name: Build release binary
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo build --release -p larp --locked 2>&1 | tee build.log
+      - name: Publish result (success or failure) to branch larp-proto-out
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p out
+          if [ -f target/release/larp.exe ]; then
+            cp target/release/larp.exe out/
+            (cd out && sha256sum larp.exe > larp.exe.sha256)
+            echo OK > out/STATUS.txt
+          else
+            echo FAILED > out/STATUS.txt
+          fi
+          rustc --version >> out/STATUS.txt 2>&1 || true
+          tail -n 300 build.log > out/build-tail.log 2>/dev/null || true
+          cd out
+          git init -q -b larp-proto-out
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "Unofficial larp prototype build output"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" larp-proto-out
+      - name: Unit tests of the new modules (in the real crate, on Windows)
+        if: success()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --release -p larp-gpu --lib -- adaptive:: steadycap:: frame::tests dlss::tests 2>&1 | tee test.log
+      - name: Publish test log
+        if: always()
+        shell: bash
+        run: |
+          [ -f test.log ] || exit 0
+          cd out
+          tail -n 120 ../test.log > test-tail.log
+          git add -A
+          git commit -q -m "Unit test log"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" larp-proto-out

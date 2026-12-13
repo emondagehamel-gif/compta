@@ -1,0 +1,40 @@
+LarpCity v1.3.1 (commit 01a5913403c77f5f86823079791e963f92998daf) + prototype changes
+=====================================================================================
+Modified 2026-12-12. This is NOT an official LarpCity build. GPL-3.0-or-later, as the
+project (see LICENSE). Official builds: https://github.com/larpcity/larp/releases
+
+Status: PROTOTYPE. The decision logic is unit-tested (cargo test) and the pacing code
+was type-checked, but the whole program was not compiled or run in the game by its
+author. Everything added is OFF unless its switch is set, so without the switches this
+build behaves as v1.3.1.
+
+What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
+
+  LARP_FRAME_RATE_ADAPTIVE=1
+      Steady frame interval. Where the game cannot hold the frame-rate cap, the pacing
+      clock takes the rate it does hold (22, 24... frames a second) so that frames are
+      presented at even steps again, and returns to the cap when the game can hold it.
+      No pause when it changes. Meant for frame generation over an uneven base rate.
+      New file crates/larp-gpu/src/steadycap.rs; small changes in frame.rs.
+
+  LARP_UPSCALER_ADAPTIVE=1   (optional floor: LARP_UPSCALER_ADAPTIVE_FLOOR=balanced|
+                              performance|ultra-performance, default performance)
+      Adaptive render scale under DLSS/FSR. The mode set in F10 is the most; one mode
+      down while frames miss the cap with the card busy, back up when there is room.
+      Each change is the same short pause as a mode change in F10. A step down that
+      does not shorten the frames by 5% is undone and none is tried again for minutes.
+      New file crates/larp-gpu/src/adaptive.rs; small changes in dlss.rs, host.rs.
+
+  LARP_DLSS_PRESET=auto
+      The DLSS model NVIDIA's "Recommended" override pairs with each mode: K for DLAA,
+      Quality and Balanced, M for Performance, L for Ultra Performance.
+      Small changes in dlss.rs.
+
+Shader cache impact: NONE expected (crates/larp-shader and shader_cache.rs untouched).
+
+Build (Windows 10/11 x64; see README.md "Building from Source"):
+  needs rustup (https://rustup.rs), Visual Studio 2022 C++ Build Tools, Windows SDK
+      cargo test -p larp-gpu --lib adaptive
+      cargo test -p larp-gpu --lib steadycap
+      cargo build --release -p larp
+  then copy target\release\larp.exe over bin\larp.exe in a COPY of your Larp folder.
