@@ -12,10 +12,15 @@ What is added (all opt-in, set in Larp\user.env, one NAME=value per line):
 
   LARP_FRAME_RATE_ADAPTIVE=1
       Steady frame interval. Where the game cannot hold the frame-rate cap, the pacing
-      clock takes the rate it does hold (22, 24... frames a second) so that frames are
+      clock takes the rate it does hold (24, 27... frames a second) so that frames are
       presented at even steps again, and returns to the cap when the game can hold it.
       No pause when it changes. Meant for frame generation over an uneven base rate.
-      New file crates/larp-gpu/src/steadycap.rs; small changes in frame.rs.
+      New file crates/larp-gpu/src/steadycap.rs; small changes in frame.rs, host.rs.
+      Second version (2026-12-12, after the first run in the game): the first paced
+      evenly (frame-to-frame change 0.8 ms against 4.3 ms) but fell to 15 a second
+      while the world streamed in and took 85 s to come back. Now the rate is set from
+      the title's own frame time and the card's busy share, goes back up within
+      seconds, and menus, loads and the first seconds after them are not judged.
 
   LARP_UPSCALER_ADAPTIVE=1   (optional floor: LARP_UPSCALER_ADAPTIVE_FLOOR=balanced|
                               performance|ultra-performance, default performance)
